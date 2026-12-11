@@ -1694,6 +1694,9 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
                 registered.add(row[8])
         elif row[1] == "dsh" and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
             paths.update(run_models.dsh_paths(row[8]))
+        elif row[1] == "omp" and row[7] and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
+            # omp writes one transcript per native session; watch it while the turn runs.
+            paths.add(pathlib.Path(row[7]))
     missing = sessions - registered
     threads = []
     if missing:

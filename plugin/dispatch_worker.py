@@ -462,8 +462,14 @@ def main(job_id, attempt=None):
     with routing.connection(True) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         allow_col = "d.allow_subagents" if version >= 15 else "1"
-        job = db.execute(f"""SELECT jobs.*,d.model AS dsh_model,d.effort AS dsh_effort,{allow_col} AS dsh_allow_subagents FROM jobs
-            LEFT JOIN dsh_launch_settings d USING(id) WHERE jobs.id=? AND status='running'""", (job_id,)).fetchone()
+        if version >= 16:
+            omp_columns = ",o.model AS omp_model,o.effort AS omp_effort,o.allow_subagents AS omp_allow_subagents"
+            omp_join = " LEFT JOIN executor_launch_settings o ON o.id=jobs.id AND o.executor='omp'"
+        else:
+            omp_columns = ",NULL AS omp_model,NULL AS omp_effort,1 AS omp_allow_subagents"
+            omp_join = ""
+        job = db.execute(f"""SELECT jobs.*,d.model AS dsh_model,d.effort AS dsh_effort,{allow_col} AS dsh_allow_subagents{omp_columns} FROM jobs
+            LEFT JOIN dsh_launch_settings d USING(id){omp_join} WHERE jobs.id=? AND status='running'""", (job_id,)).fetchone()
         launch_pids = {os.getpid()}
         if os.name == "nt" and sys.prefix != sys.base_prefix:
             # The Windows venv redirector can be the process returned by Popen.
@@ -522,6 +528,9 @@ def main(job_id, attempt=None):
             check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
+            elif job["executor"] == "omp":
+                import omp_rpc_server
+                status = omp_rpc_server.run(job, trace, diagnostics, sys.modules[__name__])
             else:
                 status = run_codex(job, trace, diagnostics)
             if status == "failed":

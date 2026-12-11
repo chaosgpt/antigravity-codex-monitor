@@ -213,4 +213,14 @@ def labels(job, trace):
         if usage is not None:
             result["tokens"] = usage
         result.update(model=model, model_display=display, effort=effort)
+    elif job["executor"] == "omp":
+        # omp reports its own session statistics over rpc-ui, so the trace is the
+        # authority for the model, the thinking level actually used and the spend.
+        result.update(model=trace.get("model", ""), model_display=trace.get("model_display", ""),
+                      effort=trace.get("effort", ""))
+        if trace.get("tokens"):
+            result["tokens"] = trace["tokens"]
+        cost = trace.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            result["cost"] = cost
     return {key: value for key, value in result.items() if value}

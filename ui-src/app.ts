@@ -8,7 +8,7 @@ import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
-type Executor = 'codex' | 'dsh';
+type Executor = 'codex' | 'dsh' | 'omp';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
@@ -84,7 +84,7 @@ type Session = {
   executor?: Executor;
   conversation_id?: string;
   dispatch_ids?: string[];
-  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'local_codex';
+  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'ag_to_omp' | 'local_codex';
   cwd: string;
   project: string;
   display_title?: string;
@@ -117,13 +117,17 @@ type DashboardState = {
   next_codex_speed?: CodexSpeed;
   codex_model_policy?: 'inherit_only' | 'allow_override';
   dsh_model_policy?: 'inherit_only' | 'allow_override';
+  omp_model_policy?: 'inherit_only' | 'allow_override';
   default_dsh_model?: string | null;
+  default_omp_model?: string | null;
   next_dsh_effort?: string | null;
+  next_omp_effort?: string | null;
   dsh_allow_subagents?: boolean;
+  omp_allow_subagents?: boolean;
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_omp_model?: string | null; requested_dsh_allow_subagents?: number | null; requested_omp_allow_subagents?: number | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -224,6 +228,20 @@ let userPinnedTheme: string | null = null;
 const MOON_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>';
 const SUN_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M15.3 4.7L14 6M6 14l-1.3 1.3"/></svg>';
 
+const PROJECT_ICONS = `<svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+  <svg class="proj-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>`;
+
+function esc(s: unknown): string {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Executor artwork and the executor metadata table. This block deliberately sits next to
+// esc() instead of at the top of the file: the rendering helpers it feeds are exercised as a
+// self-contained region, so everything they read must live inside it.
 const GEMINI_SVG = `<svg class="avatar-svg" viewBox="0 0 24 24" aria-hidden="true">
   <g clip-path="url(#gemStarClip)">
     <rect width="24" height="24" fill="#4285F4"/>
@@ -240,21 +258,107 @@ const MINI_GEMINI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" aria-hidden=
 const MINI_OPENAI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>`;
 const DSH_SVG = '<svg class="avatar-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>';
 const MINI_DSH_SVG = DSH_SVG.replace('avatar-svg', 'mini-icon mini-dsh');
+const OMP_SVG = '<svg class="avatar-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#omp-official"/></svg>';
+const MINI_OMP_SVG = OMP_SVG.replace('avatar-svg', 'mini-icon mini-omp');
 const MINI_ARROW_SVG = `<svg class="mini-arrow" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6h7M6.8 3.2L9.5 6 6.8 8.8"/></svg>`;
 
-const PROJECT_ICONS = `<svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-  <svg class="proj-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>`;
+// Every executor-dependent label, icon, palette hook, tool name and behaviour lives here.
+// Executor identity is never branched inline (`executor === 'x' ? a : b`): add a row to this
+// table instead. Fields that describe a genuinely Codex-only concept (speed, service tier,
+// standalone Codex) stay with the Codex code paths.
+const EXECUTORS = ['codex', 'dsh', 'omp'] as const;
+type ExecutorMeta = {
+  label: string;
+  sublabel: string;
+  svg: string;
+  miniSvg: string;
+  pickId: string;
+  settingsButtonId: string;
+  settingsLabelId?: string;
+  settingsLabelKey: string;
+  effortLabelKey?: string;
+  modelListTool: string;
+  modelSaveTool: string;
+  // Model-driven effort vocabulary (the catalog's `efforts` array supplies extra levels).
+  nativeEfforts: boolean;
+  // Codex-only concepts.
+  supportsSpeed: boolean;
+  managedPolicy: boolean;
+  // Harnesses that accept `allow_subagents`.
+  supportsSubagents: boolean;
+  subagentHint: string;
+  // Harnesses that stay silent until their first activity event arrives.
+  deferredActivity: boolean;
+  // A pending dispatch that requested a Codex model can only run on Codex.
+  blockedByCodexModelRequest: boolean;
+  // The state fields this executor reads and writes.
+  policyKey: 'codex_model_policy' | 'dsh_model_policy' | 'omp_model_policy';
+  modelKey: 'default_codex_model' | 'default_dsh_model' | 'default_omp_model';
+  effortKey: 'next_codex_effort' | 'next_dsh_effort' | 'next_omp_effort';
+  subagentsKey?: 'dsh_allow_subagents' | 'omp_allow_subagents';
+  requestedKey?: 'requested_codex_model' | 'requested_omp_model';
+  // Legacy payloads may omit an executor that the server has not been taught yet.
+  required: boolean;
+  waitingSession: string;
+  waitingFirst: string;
+  waitingIdle: string;
+  waitingTail: string;
+  // Shown when a `write` file change arrives without the previous file state.
+  writeUnknownHint: string;
+};
+const EXECUTOR_META: Record<Executor, ExecutorMeta> = {
+  codex: {
+    label: 'Codex', sublabel: 'Codex CLI', svg: OPENAI_SVG, miniSvg: MINI_OPENAI_SVG,
+    pickId: 'choice-codex', settingsButtonId: 'choice-effort', settingsLabelId: 'choice-effort-label',
+    settingsLabelKey: '设置 Codex 思考强度', effortLabelKey: 'Codex 思考强度 ',
+    modelListTool: 'list_codex_models', modelSaveTool: 'save_codex_model_settings',
+    nativeEfforts: false, supportsSpeed: true, managedPolicy: true, supportsSubagents: false,
+    subagentHint: '', deferredActivity: false, blockedByCodexModelRequest: false,
+    policyKey: 'codex_model_policy', modelKey: 'default_codex_model', effortKey: 'next_codex_effort',
+    requestedKey: 'requested_codex_model', required: true,
+    waitingSession: '等待 Codex 启动并写入活动…', waitingFirst: '已派给 Codex，等待第一条执行记录…',
+    waitingIdle: '正在等待返回第一步动作...', waitingTail: 'Codex 正在整理执行结果...',
+    writeUnknownHint: '本次工具记录未附逐行差异。',
+  },
+  dsh: {
+    label: 'DSH', sublabel: 'DeepSeek Harness', svg: DSH_SVG, miniSvg: MINI_DSH_SVG,
+    pickId: 'choice-dsh', settingsButtonId: 'choice-dsh-settings', settingsLabelKey: '设置 DSH 思考强度',
+    modelListTool: 'list_dsh_models', modelSaveTool: 'save_dsh_model_settings',
+    nativeEfforts: true, supportsSpeed: false, managedPolicy: false, supportsSubagents: true,
+    subagentHint: '关闭后，本对话的 DSH 任务将禁用子代理工具（单次派单可动态覆盖）。',
+    deferredActivity: true, blockedByCodexModelRequest: true,
+    policyKey: 'dsh_model_policy', modelKey: 'default_dsh_model', effortKey: 'next_dsh_effort',
+    subagentsKey: 'dsh_allow_subagents', required: true,
+    waitingSession: '等待 DSH 返回首条活动…', waitingFirst: '已派给 DSH，等待第一条执行记录…',
+    waitingIdle: '等待 DSH 下一步', waitingTail: '等待 DSH 下一步',
+    writeUnknownHint: 'DSH 未提供原文件状态，无法区分新建或覆盖。',
+  },
+  omp: {
+    label: 'OMP', sublabel: 'oh-my-pi', svg: OMP_SVG, miniSvg: MINI_OMP_SVG,
+    pickId: 'choice-omp', settingsButtonId: 'choice-omp-settings', settingsLabelKey: '设置 OMP 思考强度',
+    modelListTool: 'list_omp_models', modelSaveTool: 'save_omp_model_settings',
+    nativeEfforts: true, supportsSpeed: false, managedPolicy: false, supportsSubagents: true,
+    subagentHint: '关闭后，本对话的 OMP 任务将禁用子代理工具（单次派单可动态覆盖）。',
+    deferredActivity: true, blockedByCodexModelRequest: true,
+    policyKey: 'omp_model_policy', modelKey: 'default_omp_model', effortKey: 'next_omp_effort',
+    subagentsKey: 'omp_allow_subagents', requestedKey: 'requested_omp_model', required: false,
+    waitingSession: '等待 OMP 返回首条活动…', waitingFirst: '已派给 OMP，等待第一条执行记录…',
+    waitingIdle: '等待 OMP 下一步', waitingTail: '等待 OMP 下一步',
+    writeUnknownHint: 'OMP 未提供原文件状态，无法区分新建或覆盖。',
+  },
+};
 
-function esc(s: unknown): string {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function executorMeta(executor?: Executor): ExecutorMeta {
+  return executor && EXECUTOR_META[executor] ? EXECUTOR_META[executor] : EXECUTOR_META.codex;
 }
 
+function availableExecutors(): Executor[] {
+  return EXECUTORS.filter(key => state.executors?.[key]?.available);
+}
+
+
 function executorLabel(executor?: Executor): string {
-  return executor === 'dsh' ? 'DSH' : 'Codex';
+  return executorMeta(executor).label;
 }
 
 let lastSessionTurnKey = '';
@@ -385,7 +489,7 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
     }
   }
   if (s.status !== 'running') return {text: tr("状态待核实")};
-  return {text: taskExecutor(s) === 'dsh' ? tr("等待 DSH 返回首条活动…") : tr("等待 Codex 启动并写入活动…"), waiting:true};
+  return {text: tr(executorMeta(taskExecutor(s)).waitingSession), waiting:true};
 }
 
 function taskTitle(session: Session): string {
@@ -1063,7 +1167,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const pending = state.pending_choice;
   const bound = demoMode || (!!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
     || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation));
-  const available = (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available);
+  const available = availableExecutors();
   const saved = state.route_executor;
   const effective = saved && (!state.executors || available.includes(saved)) ? saved
     : available.length === 1 ? available[0] : null;
@@ -1082,7 +1186,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const medal = document.getElementById('brand-medal');
   if (brand && medal && brand.textContent !== executorLabel(route || undefined)) {
     brand.textContent = executorLabel(route || undefined);
-    medal.innerHTML = route === 'dsh' ? DSH_SVG : OPENAI_SVG;
+    medal.innerHTML = executorMeta(route || undefined).svg;
   }
   const showRoute = bound && !!route && !pending;
   toolbarModelExecutor = route || 'codex';
@@ -1099,19 +1203,21 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   control.hidden = !showRoute && !showModels;
   control.classList.toggle('model-only', !showRoute && showModels);
-  const showCodexSpeed = showRoute && route === 'codex';
+  const showCodexSpeed = showRoute && !!route && executorMeta(route).supportsSpeed;
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
-  const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
-  if (effortButton) {
-    effortButton.hidden = !bound || !available.includes('codex') || !state.codex_model_policy;
-    effortButton.disabled = choiceBusy;
-    document.getElementById('choice-effort-label')!.textContent = state.next_codex_effort
-      ? tr("Codex 思考强度 ") + state.next_codex_effort : tr("设置 Codex 思考强度");
-  }
-  const dshChoice = document.getElementById('choice-dsh-settings') as HTMLButtonElement | null;
-  if (dshChoice) {
-    dshChoice.hidden = !bound || !available.includes('dsh') || !state.dsh_model_policy || !!requested;
-    dshChoice.disabled = choiceBusy;
+  for (const key of EXECUTORS) {
+    const meta = executorMeta(key);
+    const button = document.getElementById(meta.settingsButtonId) as HTMLButtonElement | null;
+    if (button) {
+      button.hidden = !bound || !available.includes(key) || !settingsFor(key).policy
+        || (meta.blockedByCodexModelRequest && !!requested);
+      button.disabled = choiceBusy;
+    }
+    if (meta.settingsLabelId) {
+      const label = document.getElementById(meta.settingsLabelId);
+      const effort = settingsFor(key).effort;
+      if (label) label.textContent = effort ? tr(meta.effortLabelKey || meta.settingsLabelKey) + effort : tr(meta.settingsLabelKey);
+    }
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -1121,7 +1227,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (speedGroup && pending) {
     speedGroup.hidden = !available.length;
     const fastGroup = speedGroup.querySelector?.<HTMLElement>('.fast-group');
-    if (fastGroup) fastGroup.hidden = !available.includes('codex');
+    if (fastGroup) fastGroup.hidden = !EXECUTORS.some(key => executorMeta(key).supportsSpeed && available.includes(key));
     const value = choiceFastEnabled(pending);
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
@@ -1133,7 +1239,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
   const speedDescription = fast === 'inherit' ? tr("随 Codex 配置") : tr("仅当前对话生效");
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
-    btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
+    btn.disabled = !bound || choiceBusy || state.executors?.codex?.available === false;
     btn.setAttribute('data-speed-unknown', String(unknown));
     btn.setAttribute('aria-checked', String(enabled));
     btn.title = `Codex Fast · ${unknown ? tr("待确认") : enabled ? tr("开") : tr("关")}${tr('（{0}）', speedDescription)}`;
@@ -1151,7 +1257,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
   if (menuReset) {
     menuReset.hidden = !showCodexSpeed || fast === 'inherit';
-    menuReset.disabled = choiceBusy || !bound || state.executors?.codex.available === false;
+    menuReset.disabled = choiceBusy || !bound || state.executors?.codex?.available === false;
   }
   const hideAccess = !app || state.write_sandbox !== 'full-access';
   const fullAccess = document.getElementById('full-access-note');
@@ -1176,7 +1282,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
+      || info?.available === false || !!(btn.dataset.pick && requested && executorMeta(key).blockedByCodexModelRequest);
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
       btn.dataset.unavailable = String(info?.available === false);
@@ -1185,8 +1291,10 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.title = info?.available === false ? info.reason || tr("不可用") : destination;
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
-  const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
-  const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
+  const listed = bound && state.executors
+    ? EXECUTORS.map(key => state.executors?.[key]).filter((entry): entry is Availability[Executor] => !!entry) : [];
+  const missing = listed.filter(e => !e.available);
+  const reason = missing.length && missing.length === listed.length ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
   if (detect) detect.hidden = !bound || demoMode;
   const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
@@ -1275,7 +1383,7 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
+  const modelSetting = defaults || EXECUTORS.some(key => executorMeta(key).modelSaveTool === name);
   if (name === 'set_monitor_executor') switchingRoute = {conversation, executor: args.executor as Executor};
   if (modelSetting) modelError = '';
   choiceBusy = true;
@@ -1559,7 +1667,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     else if (s.status === 'failed') status = tr("✕ 执行失败");
     else if (s.status === 'aborted') status = tr("■ 已中止");
     const title = esc(taskTitle(s));
-    const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
+    const html = `<span class="mt-card-top"><span class="mt-exec">${executorMeta(executor).miniSvg}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
       <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? tr("正在查看") : tr("查看日志")}</span></span>${progress}`;
     const previousKey = existing.has(s.session_id) ? s.session_id : s.dispatch_ids?.find(id => existing.has(id));
     const card = existing.get(previousKey) || document.createElement('button');
@@ -1704,7 +1812,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid));
   if (menusChanged && picker) {
     const active = list.find(s => s.session_id === selectedSid);
-    const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
+    const avatar = (s: Session) => executorMeta(s.executor).miniSvg;
     const trigger = document.getElementById('task-trigger')!;
     trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${tr("{0}轮", active.turns.length)}</span>`}`
       : `<span class="task-trigger-title">${tr("暂无历史任务")}</span>`;
@@ -1739,7 +1847,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             const itemsHtml = g.sessions
               .map((s) => {
                 const firstPrompt = taskTitle(s);
-                const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
+                const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${executorMeta(s.executor).miniSvg}</span>`;
                 return conversationRow(s, 'side-list', `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
@@ -1868,7 +1976,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <span class="thread-name">${esc(sess.project)}</span>
           ${waitingBadge(sess) || (sess.status === 'running' ? `<span class="header-run-dot" title="${tr("执行中")}"></span>` : '')}
         </div>
-        <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
+        <div class="thread-sub"><span class="who">${executorMeta(activeExecutor).miniSvg}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
       </div>`;
   }
 
@@ -1930,7 +2038,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           ? (inheritedModel || inheritedEffort ? runLabel(inheritedModel, inheritedEffort, t.status) : '')
           : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(turnModel(t), t.effort, t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
-      const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
+      const meta = executorMeta(executor);
+      const executorAvatar = meta.svg;
       const executorAvatarCls = 'avatar-cx';
       const executorOnRight = false;
 
@@ -2005,11 +2114,11 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           ? `<span class="step-pill st-run">${tr("已中止")}</span>`
           : t.status === 'unverified' ? `<span class="step-pill">${tr("旧任务 · 状态待核实")}</span>` : '';
       const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
-      const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
+      const waitingFirst = meta.deferredActivity && !t.events.length && !t.last_event_ms;
       const progress = finishing ? tr("执行完成") : waitingFirst ? tr("已派出，等待执行记录") : waitingCall ? tr("等待命令结果") : tr("正在执行");
       const summaryBits = [terminalBadge || (isRun ? progress : tr("已完成执行"))];
       const lastUpdate = t.last_event_ms || t.started_ms;
-      const quiet = isRun && !finishing && executor === 'dsh' && lastUpdate
+      const quiet = isRun && !finishing && meta.deferredActivity && lastUpdate
         ? `<span class="quiet-time" data-since="${lastUpdate}" data-first="${!!waitingFirst}"></span>` : '';
       if (t.cmd_count > 0) summaryBits.push(tr("{0} 条命令", t.cmd_count));
       if (dedupFiles.length > 0) summaryBits.push(tr("{0} 个文件", dedupFiles.length));
@@ -2084,7 +2193,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               .map((ch, cIdx) => {
                 const cKey = `${eKey}:f:${cIdx}`;
                 const type = fileKinds.get(ch.kind) || updatedFile;
-                const missingDiff = ch.kind === 'write' ? tr("DSH 未提供原文件状态，无法区分新建或覆盖。") : tr("本次工具记录未附逐行差异。");
+                const missingDiff = ch.kind === 'write' ? tr(meta.writeUnknownHint) : tr("本次工具记录未附逐行差异。");
                 return `
                   <div class="step">
                     <details class="step-box" data-key="${esc(cKey)}" ${expandedKeys.has(cKey) ? 'open' : ''}>
@@ -2152,7 +2261,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       <div class="trace-body">
                         ${before ? `<button type="button" class="older-events" data-turn="${esc(t.turn_id)}" data-before="${before}">${tr("查看更早记录（还有 {0} 条）", before)}</button>` : ''}
                         ${t.omitted_files ? `<small>${tr("另有 {0} 条文件记录", t.omitted_files)}</small>` : ''}
-                        ${stepsHtml || `<div class="step-wait">${waitingFirst ? tr("已派给 DSH，等待第一条执行记录…") : executor === 'dsh' ? tr("等待 DSH 下一步") : tr("正在等待返回第一步动作...")}</div>`}
+                        ${stepsHtml || `<div class="step-wait">${waitingFirst ? tr(meta.waitingFirst) : tr(meta.waitingIdle)}</div>`}
                       </div>
                     </details>`
                   : (turnRail || t.status === 'completed') ? `<div class="trace-drawer">${traceSummary}</div>` : terminalBadge
@@ -2170,8 +2279,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       <div class="rich-body">${formatRichText(reply.text)}</div>${reply.button}
                       ${fileChipsHtml}
                     </div>`
-                  : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : tr("Codex 正在整理执行结果...")}</span></div>`
+                  : isRun && (!meta.deferredActivity || (!waitingCall && t.events.length > 0))
+                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${tr(meta.waitingTail)}</span></div>`
                     : fileChipsHtml
               }
             </div>
@@ -2253,13 +2362,18 @@ function isDashboardState(value: unknown): value is DashboardState {
   const data = value as DashboardState;
   if (data.changed === false) return typeof data.fingerprint === 'string' && !!data.fingerprint;
   if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id, data.catalog_cwd].some((value) => value !== undefined && typeof value !== 'string')) return false;
-  const validExecutor = (value: unknown) => value === 'codex' || value === 'dsh';
+  const validExecutor = (value: unknown): value is Executor => (EXECUTORS as readonly string[]).includes(value as string);
   if (data.conversation_id !== undefined && typeof data.conversation_id !== 'string') return false;
   if (data.history_session_ids !== undefined && (!Array.isArray(data.history_session_ids)
       || !data.history_session_ids.every(id => typeof id === 'string'))) return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
   if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
-  if (data.executors && [data.executors.codex, data.executors.dsh].some((e) => typeof e?.available !== 'boolean')) return false;
+  // Executors the server marks as required must report availability; later ones are
+  // validated only when the payload advertises them.
+  if (data.executors && EXECUTORS.some((key) => {
+    const entry = data.executors?.[key];
+    return (EXECUTOR_META[key].required || entry !== undefined) && typeof entry?.available !== 'boolean';
+  })) return false;
   return Array.isArray(data.sessions) && data.sessions.every((session) =>
     session && (session.executor === undefined || validExecutor(session.executor)) && typeof session.session_id === 'string' && Array.isArray(session.turns)
     && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
@@ -2859,14 +2973,15 @@ function emptyModelExecutors(): Executor[] {
   if (!app || state.pending_choice) return [];
   if (!state.new_chat_defaults && (!state.conversation_id || state.sessions?.length || state.route_executor
       || state.conversation_id !== (hostConversation || viewedConversation || state.conversation_id))) return [];
-  return (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available && settingsFor(key).policy);
+  return availableExecutors().filter(key => settingsFor(key).policy);
 }
 
 function settingsFor(executor: Executor) {
-  if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
-    effort: state.next_dsh_effort, allow_subagents: state.dsh_allow_subagents ?? true, managed: false, requested: null};
-  return {policy: state.codex_model_policy, model: state.default_codex_model, effort: state.next_codex_effort,
-    allow_subagents: true, managed: !!state.model_policy_managed, requested: state.pending_choice?.requested_codex_model};
+  const meta = executorMeta(executor);
+  return {policy: state[meta.policyKey], model: state[meta.modelKey], effort: state[meta.effortKey],
+    allow_subagents: meta.subagentsKey ? state[meta.subagentsKey] ?? true : true,
+    managed: meta.managedPolicy && !!state.model_policy_managed,
+    requested: meta.requestedKey ? state.pending_choice?.[meta.requestedKey] ?? null : null};
 }
 
 function editedModelSettings() {
@@ -2883,7 +2998,8 @@ function editedModelSettings() {
   let effort = modelDraft.effort ?? saved.effort ?? '';
   if ((policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || ''))
       && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
-  const allow_subagents = dialogModelExecutor === 'dsh' ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
+  const allow_subagents = executorMeta(dialogModelExecutor).supportsSubagents
+    ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
   return {policy, model, effort, allow_subagents, row, configured};
 }
 
@@ -2917,7 +3033,7 @@ function syncModelSettings(available: boolean): void {
   document.getElementById('model-entry-effort')!.textContent = effortLabel;
   if (!dialog.open) return;
   const fromChoice = dialog.dataset.pending;
-  const valid = fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
+  const valid = fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor]?.available
     : dialog.dataset.empty === 'true' ? emptyModelExecutors().includes(dialogModelExecutor)
     : available && dialogModelExecutor === toolbarModelExecutor;
   if (!valid || dialog.dataset.conversation !== (state.conversation_id || '')) { dialog.close(); return; }
@@ -2932,11 +3048,15 @@ function syncModelSettings(available: boolean): void {
   const subSection = document.getElementById('dsh-subagent-section');
   const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
   if (subSection && subToggle) {
-    subSection.hidden = dialogModelExecutor !== 'dsh';
+    const subMeta = executorMeta(dialogModelExecutor);
+    subSection.hidden = !subMeta.supportsSubagents;
+    subSection.dataset.executor = dialogModelExecutor;
     subToggle.disabled = choiceBusy;
     subToggle.setAttribute('aria-checked', String(edit.allow_subagents));
     const subState = document.getElementById('dsh-subagent-state');
     if (subState) subState.textContent = edit.allow_subagents ? tr("开") : tr("关");
+    const subHint = document.getElementById('dsh-subagent-hint');
+    if (subHint) subHint.textContent = subMeta.supportsSubagents ? tr(subMeta.subagentHint) : '';
   }
   const custom = edit.policy === 'allow_override';
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
@@ -2971,6 +3091,10 @@ const demoCatalog: Record<Executor, CatalogModel[]> = {
   dsh: [
     {model: 'deepseek/deepseek-chat', efforts: ['medium', 'high'], configured: true},
     {model: 'deepseek/deepseek-reasoner', efforts: ['medium', 'high']},
+  ],
+  omp: [
+    {model: 'oh-my-pi/pi-default', efforts: ['off', 'minimal', 'low', 'medium', 'high', 'auto'], configured: true},
+    {model: 'oh-my-pi/pi-reasoner', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'auto']},
   ],
 };
 let catalogModels: CatalogModel[] = [];
@@ -3046,13 +3170,13 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
-    const reply = !demoMode && app ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
+    const reply = !demoMode && app ? await app.callServerTool({name: executorMeta(dialogModelExecutor).modelListTool,
       arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
     const models = demoMode ? demoCatalog[dialogModelExecutor] : (reply?.structuredContent as {models?: unknown} | undefined)?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
     if (reply?.isError || !rows.length) throw new Error();
-    if (dialogModelExecutor === 'dsh') {
+    if (executorMeta(dialogModelExecutor).nativeEfforts) {
       const levels = document.getElementById('effort-options')!;
       for (const level of new Set(rows.flatMap(row => row.efforts || []))) {
         if (Array.from(levels.querySelectorAll<HTMLElement>('[data-effort]')).some(b => b.dataset.effort === level)) continue;
@@ -3084,7 +3208,6 @@ function wireModelSettings(): void {
   const pickerButton = document.getElementById('model-picker-btn')!;
   const list = document.getElementById('model-options')!;
   const input = document.getElementById('model-id') as HTMLInputElement;
-  const effortButton = document.getElementById('choice-effort');
 
   const effort = document.getElementById('next-effort') as HTMLButtonElement | null;
   const effortOptions = document.getElementById('effort-options');
@@ -3156,12 +3279,13 @@ function wireModelSettings(): void {
   };
   document.getElementById('empty-model-actions')?.addEventListener('click', event => {
     const executor = (event.target as Element).closest<HTMLElement>('[data-empty-model]')?.dataset.emptyModel;
-    if (executor === 'codex' || executor === 'dsh') openSettings(executor, '', true);
+    if (executor && (EXECUTORS as readonly string[]).includes(executor)) openSettings(executor as Executor, '', true);
   });
   trigger.onclick = () => { if (!trigger.hidden) openSettings(toolbarModelExecutor); };
-  if (effortButton) effortButton.onclick = () => openSettings('codex', state.pending_choice?.dispatch_id);
-  const dshChoice = document.getElementById('choice-dsh-settings');
-  if (dshChoice) dshChoice.onclick = () => openSettings('dsh', state.pending_choice?.dispatch_id);
+  for (const key of EXECUTORS) {
+    const button = document.getElementById(executorMeta(key).settingsButtonId);
+    if (button) button.onclick = () => openSettings(key, state.pending_choice?.dispatch_id);
+  }
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
@@ -3239,7 +3363,7 @@ function wireModelSettings(): void {
   const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
   if (subToggle) {
     subToggle.onclick = () => {
-      if (choiceBusy || dialogModelExecutor !== 'dsh') return;
+      if (choiceBusy || !executorMeta(dialogModelExecutor).supportsSubagents) return;
       editModelSettings({allow_subagents: !editedModelSettings().allow_subagents});
     };
   }
@@ -3258,17 +3382,12 @@ function wireModelSettings(): void {
     }
     input.setAttribute('aria-invalid', 'false');
     const {policy, model, effort, allow_subagents} = editedModelSettings();
+    const meta = executorMeta(dialogModelExecutor);
     if (demoMode) {
-      if (dialogModelExecutor === 'dsh') {
-        state.dsh_model_policy = policy;
-        if (policy === 'allow_override') state.default_dsh_model = model;
-        state.next_dsh_effort = effort;
-        state.dsh_allow_subagents = allow_subagents;
-      } else {
-        state.codex_model_policy = policy;
-        if (policy === 'allow_override') state.default_codex_model = model;
-        state.next_codex_effort = effort;
-      }
+      state[meta.policyKey] = policy;
+      if (policy === 'allow_override') state[meta.modelKey] = model;
+      state[meta.effortKey] = effort;
+      if (meta.subagentsKey) state[meta.subagentsKey] = allow_subagents;
       dialog.close();
       render();
       return;
@@ -3278,10 +3397,9 @@ function wireModelSettings(): void {
     if (policy && policy !== saved.policy) changes.policy = policy;
     if (policy === 'allow_override' && model !== (saved.model || '')) changes.model = model;
     if (effort !== (saved.effort || '')) changes.effort = effort;
-    if (dialogModelExecutor === 'dsh' && allow_subagents !== saved.allow_subagents) changes.allow_subagents = allow_subagents;
+    if (meta.supportsSubagents && allow_subagents !== saved.allow_subagents) changes.allow_subagents = allow_subagents;
     const draft = modelDraft;
-    const tool = state.new_chat_defaults ? 'save_new_chat_models'
-      : dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
+    const tool = state.new_chat_defaults ? 'save_new_chat_models' : meta.modelSaveTool;
     const args = state.new_chat_defaults ? {...changes, executor: dialogModelExecutor} : changes;
     if (!Object.keys(changes).length || await submitSetting(tool, args)) {
       if (dialog.open && draft === modelDraft) dialog.close();
@@ -3739,7 +3857,9 @@ function wireControls(): void {
     };
     document.getElementById('reopen-choice')!.onclick = () => { deferredDispatch = ''; render(); };
   }
-  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG]]) {
+  const choiceIcons: Array<[string, string]> = [['choice-source', GEMINI_SVG],
+    ...EXECUTORS.map((key): [string, string] => [executorMeta(key).pickId, executorMeta(key).svg])];
+  for (const [id, icon] of choiceIcons) {
     const node = document.getElementById(id);
     if (node) node.innerHTML = icon;
   }
@@ -3960,6 +4080,7 @@ async function boot(): Promise<void> {
     };
     const codex = { ...context, executor: 'codex' as const, model: demoCatalog.codex[0].model, effort: 'high' };
     const dsh = { ...context, executor: 'dsh' as const, model: demoCatalog.dsh[0].model, effort: 'medium' };
+    const omp = { ...context, executor: 'omp' as const, model: demoCatalog.omp[0].model, effort: 'low' };
     const demo1: Session = {
       ...codex,
       session_id: 'demo-1',
@@ -4051,23 +4172,73 @@ async function boot(): Promise<void> {
         tokens: { input: 8100, cached: 6480, output: 1540, total: 9640, scope: 'turn' },
       }],
     };
+    const demo3: Session = {
+      ...omp,
+      session_id: 'demo-3',
+      direction: 'ag_to_omp',
+      project: 'auth-service',
+      display_title: 'Trace flaky refresh retries',
+      updated_fmt: '2026-11-26 10:06:40',
+      updated_ms: now - 520000,
+      tokens_used: 7120,
+      status: 'completed',
+      turns: [{
+        ...omp,
+        turn_id: 'demo-3',
+        started_ms: now - 542000,
+        started_fmt: '2026-11-26 10:05:38',
+        ended_fmt: '2026-11-26 10:06:40',
+        duration_s: 62,
+        status: 'completed',
+        prompt: 'Trace the flaky retry in `src/auth/refresh_retry.ts` and explain the root cause before changing anything.',
+        final_message: 'Retries shared a module-level timer, so two refreshes overlapped and one cleared the other’s lock. Reported the root cause with the two overlapping stack traces.',
+        events: [
+          { kind: 'commentary', ts: '10:05', text: 'Reading the retry helper and the two failing traces before proposing a fix.' },
+          {
+            kind: 'command',
+            ts: '10:06',
+            cmd: 'rg -n "retryTimer" src/auth',
+            exit_code: 0,
+            duration_s: 0.9,
+            output: 'src/auth/refresh_retry.ts:14:let retryTimer: number | null = null;\nsrc/auth/refresh_retry.ts:41:  retryTimer = window.setTimeout(run, delay);',
+          },
+          {
+            kind: 'file_change',
+            ts: '10:06',
+            changes: [{
+              path: 'src/auth/refresh_retry.ts',
+              kind: 'write',
+              diff: '',
+            }],
+          },
+        ],
+        files: [{ path: 'src/auth/refresh_retry.ts', kind: 'write' }],
+        cmd_count: 1,
+        tokens: { input: 6100, cached: 4880, output: 1020, total: 7120, scope: 'turn' },
+      }],
+    };
     const locale = params.get('lang');
     const demoLanguage = locale === 'en' ? 'en' : 'zh-CN';
-    const sessions = [demo1, demo2];
+    const sessions = [demo1, demo2, demo3];
     state = {
       conversation_id: context.conversation_id,
       followup_mode: context.followup_mode,
       route_executor: 'codex',
-      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' } },
+      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' },
+        omp: { available: true, label: 'OMP' } },
       configured_fast: false,
       next_codex_speed: 'fast',
       codex_model_policy: 'allow_override',
       dsh_model_policy: 'allow_override',
+      omp_model_policy: 'allow_override',
       default_codex_model: codex.model,
       default_dsh_model: dsh.model,
+      default_omp_model: omp.model,
       next_codex_effort: codex.effort,
       next_dsh_effort: dsh.effort,
+      next_omp_effort: omp.effort,
       dsh_allow_subagents: true,
+      omp_allow_subagents: true,
       language: demoLanguage,
       sessions,
     };

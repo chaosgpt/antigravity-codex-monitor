@@ -820,7 +820,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 26)
+        self.assertEqual(len(tools), 28)
         for tool in tools:
             wire = tool.model_dump(by_alias=True)
             with self.subTest(tool=wire['name']):
@@ -1130,6 +1130,7 @@ if sys.argv[1] != 'child':
 
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_PATH=str(cli),
                         ANTIGRAVITY_MONITOR_CODEX_PATH=str(self.path/"missing"),
+                        ANTIGRAVITY_MONITOR_OMP_PATH=str(self.path/"missing-omp"),
                         DSH_TEST_PYTHON=sys.executable, DSH_TEST_FIXTURE=str(fixture)), patch.object(subprocess, "Popen", launch):
             try:
                 for name in ("first", "other"):
@@ -1404,11 +1405,12 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_omp_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
-                     "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed", "list_dsh_models", "list_codex_models")]
+                     "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed", "list_dsh_models", "list_codex_models",
+                     "list_omp_models")]
             tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
             listing = fake.with_suffix(".json")
             listing.write_text(json.dumps(tools), encoding="utf-8")
@@ -2652,8 +2654,8 @@ function session(session_id, project, turns) {
     'language-dialog': {open:true, querySelectorAll: () => [languageButton], close() { this.open = false; }},
   });
   await demo.read('boot()');
-  assert.equal(demo.read('state.sessions.length'), 2);
-  assert.equal(demo.read('state.sessions.map(s => s.executor).join()'), 'codex,dsh');
+  assert.equal(demo.read('state.sessions.length'), 3);
+  assert.equal(demo.read('state.sessions.map(s => s.executor).join()'), 'codex,dsh,omp');
   assert.equal(demo.read('language'), 'en');
   assert.equal(demo.read('document.documentElement.dataset.theme'), 'dark');
   assert.equal(demo.nodes['route-control'].hidden, false);
@@ -2671,7 +2673,7 @@ function session(session_id, project, turns) {
   assert.equal(demo.read('selectedSid'), 'demo-2');
   demo.nodes['refresh-btn'].onclick();
   await demo.read('pollNow()');
-  assert.equal(demo.read('state.sessions.length'), 2);
+  assert.equal(demo.read('state.sessions.length'), 3);
   assert.equal(demo.intervals.length, 0);
   assert.deepEqual(demo.fetches, []);
   const web = fixture({ web: true });

@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import dispatch_log
 import dsh_control
+from codex_paths import omp_home
 from executables import codex_command
 from interaction_io import stdout_queue
 import dsh_groups
@@ -152,6 +153,47 @@ def safe_child(root, path):
     return path
 
 
+OMP_SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def recorded_omp_session(sid):
+    """The transcript omp wrote for one session: ledger path first, then the agent directory."""
+    with routing.connection() as db:
+        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 9:
+            row = db.execute("""SELECT native_rollout_path FROM jobs WHERE executor='omp'
+                AND native_rollout_path IS NOT NULL
+                AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)
+                ORDER BY updated DESC, rowid DESC LIMIT 1""", (sid, sid)).fetchone()
+            if row and row[0]:
+                return Path(row[0])
+    home = Path(os.path.abspath(omp_home()))
+    sessions = home / "sessions"
+    if not sessions.is_dir():
+        return None
+    matches = sorted(sessions.glob("*/*_" + sid + ".jsonl*"))
+    if len(matches) > 1:
+        raise ValueError(localize("找到多个同编号的 OMP 会话文件，请核对后重试"))
+    return matches[0] if matches else None
+
+
+def delete_omp(sid):
+    """Remove one omp session transcript.
+
+    omp exposes no delete command and a session id is only unique inside the project
+    directory that owns it, so remove exactly the transcript the ledger recorded.
+    """
+    if not OMP_SESSION_ID.fullmatch(sid):
+        raise ValueError(localize("OMP 会话编号无效"))
+    path = recorded_omp_session(sid)
+    if path is None:
+        raise ValueError(localize("找不到这段 OMP 会话的记录"))
+    home = Path(os.path.abspath(omp_home()))
+    if not path.is_absolute() or not path.is_relative_to(home):
+        raise ValueError(localize("OMP 会话文件不在 OMP 目录内，已停止删除"))
+    safe_child(home, path)
+    path.unlink(missing_ok=True)
+
+
 def delete_dsh(sid):
     if not re.fullmatch(r"session-[A-Za-z0-9_-]{1,128}", sid):
         raise ValueError(localize("DSH 会话编号无效"))
@@ -241,7 +283,7 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
                     raise ValueError(localize("这段原生会话的删除正在进行，请刷新后重试"))
         try:
             if native:
-                (delete_codex if executor == "codex" else delete_dsh)(native)
+                delete_native(executor, native)
         except Exception:
             with routing.connection(True) as db:
                 db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
@@ -251,6 +293,18 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
             db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
         recover_launcher_cleanup(path)
     return {"deleted": True, "dispatch_ids": list(group)}
+
+
+# Each executor owns the format of its native conversation; adding one means one entry.
+EXECUTOR_DELETERS = {"codex": "delete_codex", "dsh": "delete_dsh", "omp": "delete_omp"}
+
+
+def delete_native(executor, native):
+    """Remove one native conversation with the remover that owns its format.
+
+    The name resolves at call time so a caller (or test) can substitute one remover.
+    """
+    return globals()[EXECUTOR_DELETERS[executor]](native)
 
 
 def deletion_plan(db, path, dispatch_id, session_id, scope):

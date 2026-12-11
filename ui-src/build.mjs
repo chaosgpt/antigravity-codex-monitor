@@ -39,6 +39,9 @@ const bolt = '<svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentCol
 const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
+// oh-my-pi ships no artwork in this repo: a stroked rounded square around a pi glyph,
+// which stays distinct from the OpenAI knot and the DSH silhouette at 14px and 37px.
+const ompGlyph = '<rect x="1.95" y="1.95" width="20.1" height="20.1" rx="6.1" fill="none" stroke="currentColor" stroke-width="2.05"/><path d="M7.4 9.7h9.2M9.6 9.7v6M14.4 9.7v6" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round"/>';
 const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
 const languageIcon = '<svg class="language-globe" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><ellipse cx="10" cy="10" rx="3.3" ry="7.4"/><path d="M2.6 10h14.8"/></svg>';
 const slidersIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
@@ -119,18 +122,38 @@ const css = `
   --ink: #e8eef7; --ink-2: #9fb0c7; --ink-3: #7b8fa9; --border: #263449; --border-soft: #1d2839;
   --clay: #4d8bff; --accent-text: #79aaff; --clay-soft: #1d3152; --ag-accent: #8ca4e8;
 }
+[data-theme="light"][data-route="omp"], [data-theme="light"] [data-executor="omp"] {
+  --canvas: #f9f7fe; --surface: #fff; --surface-subtle: #f3f0fc; --surface-warm: #eae4fa;
+  --code-bg: #f4f1fd; --bubble-ag: #ece7fb; --bubble-ag-border: #cec2ef;
+  --ink: #1e1633; --ink-2: #564d78; --ink-3: #5d5480; --border: #d9cff1; --border-soft: #ebe5f9;
+  --clay: #6d28d9; --accent-text: #5b21b6; --clay-soft: #ece7fd;
+  --edge-strong: #8f82bd;
+  --sage: #1c6b4a; --crimson: #b1352f; --amber: #9a5b13; --ag-accent: #43599a;
+}
+[data-theme="dark"][data-route="omp"], [data-theme="dark"] [data-executor="omp"] {
+  --canvas: #14101f; --surface: #1c1730; --surface-subtle: #181327; --surface-warm: #241d3d;
+  --code-bg: #100c1a; --bubble-ag: #221b39; --bubble-ag-border: #3f3463;
+  --ink: #ece7fb; --ink-2: #b7acda; --ink-3: #a79ccb; --border: #3a3159; --border-soft: #292142;
+  --clay: #a78bfa; --accent-text: #c4b5fd; --clay-soft: #2b2350; --edge-strong: #6f6296;
+  --ag-accent: #8ca4e8;
+}
 [data-executor="codex"] { --accent-text: var(--clay); }
 [data-executor] { color: var(--ink); }
 [data-route="dsh"] .chat-header { box-shadow: inset 0 2px var(--clay); }
 [data-executor="dsh"] .reply-card { border-left: 2px solid var(--clay); }
 [data-executor="dsh"] .trace-drawer { background: var(--surface-subtle); }
 [data-executor="dsh"] .live-chip, [data-executor="dsh"] .avatar-cx, [data-executor="dsh"] .mini-dsh { color: var(--accent-text); }
+[data-route="omp"] .chat-header { box-shadow: inset 0 2px var(--clay); }
+[data-executor="omp"] .reply-card { border-left: 2px solid var(--clay); }
+[data-executor="omp"] .trace-drawer { background: var(--surface-subtle); }
+[data-executor="omp"] .live-chip, [data-executor="omp"] .avatar-cx, [data-executor="omp"] .mini-omp { color: var(--accent-text); }
 [hidden] { display: none !important; }
 .route-control, .route-options, .fast-group, .fast-switch { display: inline-flex; align-items: center; }
 .route-control { gap: 8px; font: 12px var(--sans); white-space: nowrap; color: var(--ink-2); }
 .route-options { gap: 2px; padding: 3px; border-radius: 999px; background: var(--surface-warm); box-shadow: inset 0 0 0 1px var(--border-soft); }
 .route-options button, .fast-switch, .speed-reset, .choice-later, .reopen-choice, .retry-detect { color: var(--ink-2); border: 0; background: transparent; font: inherit; cursor: pointer; border-radius: 999px; }
 .route-dsh-icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 3px; }
+.route-omp-icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 3px; }
 .route-options button { padding: 5px 10px; transition: color .16s, background .16s, box-shadow .16s; }
 .route-options button[aria-pressed="true"] { background: var(--surface); color: var(--accent-text,var(--clay)); box-shadow: 0 1px 4px #0002; font-weight: 650; }
 .route-options button:hover:enabled, .choice-later:hover, .speed-reset:hover { background: var(--surface); color: var(--ink); }
@@ -158,13 +181,15 @@ const css = `
 .choice-actions { display: grid; gap: 9px; }
 .choice-pick { --tone: #9f4d2c; --wash: #f8eee5; --rim: #e9cbb8; display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left; color: var(--ink); background: linear-gradient(105deg,var(--wash),var(--surface)); border: 1px solid var(--rim); border-radius: 17px; cursor: pointer; transition: transform .16s, box-shadow .16s, border-color .16s; }
 .choice-pick[data-pick="dsh"] { --tone: #265bb6; --wash: #eaf2ff; --rim: #cadbf1; }
+.choice-pick[data-pick="omp"] { --tone: #5b21b6; --wash: #f1ecfe; --rim: #d4c8f4; --edge: #8f82bd; }
 [data-theme="dark"] .choice-pick { --tone: #eeaa89; --wash: #392d27; --rim: #554138; }
 [data-theme="dark"] .choice-pick[data-pick="dsh"] { --tone: #8ab5ff; --wash: #203049; --rim: #344963; }
+[data-theme="dark"] .choice-pick[data-pick="omp"] { --tone: #bda7fc; --wash: #251e45; --rim: #3f3468; --edge: #7a6da2; }
 .pick-medal, .pick-arrow { border-radius: 50%; display: grid; place-items: center; color: var(--tone); }
 .pick-medal { width: 37px; height: 37px; background: var(--surface); box-shadow: 0 1px 4px #0001; }
 .pick-medal svg { width: 24px; height: 24px; }
-#choice-dsh { background: none; box-shadow: none; }
-#choice-dsh svg { width: 37px; height: 37px; }
+:is(#choice-dsh, #choice-omp) { background: none; box-shadow: none; }
+:is(#choice-dsh, #choice-omp) svg { width: 37px; height: 37px; }
 .pick-name { flex: 1; font: 600 16px var(--sans); }
 .pick-name small { display: block; font: 11px/1.5 var(--sans); color: var(--ink-2); }
 .pick-arrow { width: 27px; height: 27px; background: var(--wash); transition: transform .16s; }
@@ -174,16 +199,16 @@ const css = `
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
 .choice-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 14px; color: var(--ink-2); font: 12px var(--sans); }
 .choice-foot .fast-group { margin-inline-start: auto; }
-:is(#choice-effort, #choice-dsh-settings), #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-:is(#choice-effort, #choice-dsh-settings) {
+:is(#choice-effort, #choice-dsh-settings, #choice-omp-settings), #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+:is(#choice-effort, #choice-dsh-settings, #choice-omp-settings) {
   min-height: 34px; padding: 6px 11px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--clay) 23%, var(--border-soft));
   background: var(--clay-soft); color: color-mix(in srgb, var(--clay) 65%, var(--ink)); font: 600 13px/1.4 var(--sans);
 }
-:is(#choice-effort, #choice-dsh-settings):hover:enabled { border-color: var(--clay); }
-:is(#choice-effort, #choice-dsh-settings) svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
+:is(#choice-effort, #choice-dsh-settings, #choice-omp-settings):hover:enabled { border-color: var(--clay); }
+:is(#choice-effort, #choice-dsh-settings, #choice-omp-settings) svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
 @media (max-width: 360px) {
   .choice-foot { column-gap: 6px; }
-  :is(#choice-effort, #choice-dsh-settings) { padding-inline: 8px; font-size: 12px; }
+  :is(#choice-effort, #choice-dsh-settings, #choice-omp-settings) { padding-inline: 8px; font-size: 12px; }
 }
 .choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
 #cancel-pending { margin-inline-start: -5px; min-height: 30px; padding: 4px 5px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font: 12px/1.4 var(--sans); }
@@ -831,6 +856,8 @@ ${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
 ${dshLicense}
     -->
     <symbol id="dsh-official" viewBox="0 0 1024 1024">${dshIcon}</symbol>
+    <!-- oh-my-pi inline mark (no upstream asset in this repository) -->
+    <symbol id="omp-official" viewBox="0 0 24 24">${ompGlyph}</symbol>
     <clipPath id="gemStarClip">
       <path d="M12 1.2C12 7.18 7.18 12 1.2 12C7.18 12 12 16.82 12 22.8C12 16.82 16.82 12 22.8 12C16.82 12 12 7.18 12 1.2Z"/>
     </clipPath>
@@ -896,7 +923,7 @@ ${dshLicense}
     <header class="chat-header">
       <div class="route-control" id="route-control" hidden>
         <span class="route-label">下一个派发任务给</span><div class="route-options" id="route-options" role="group" aria-label="选择下一个派发任务的执行器">
-          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button>
+          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button><button type="button" data-route-pick="omp" aria-pressed="false" title="oh-my-pi"><svg class="route-omp-icon" viewBox="0 0 24 24" aria-hidden="true">${ompGlyph}</svg>OMP</button>
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
@@ -972,6 +999,7 @@ ${dshLicense}
       <span id="empty-model-label">新对话的默认模型</span>
       <button type="button" data-empty-model="codex" aria-haspopup="dialog" aria-controls="model-settings" hidden>Codex 模型</button>
       <button type="button" data-empty-model="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>DSH 模型</button>
+      <button type="button" data-empty-model="omp" aria-haspopup="dialog" aria-controls="model-settings" hidden>OMP 模型</button>
     </div>
     <nav id="question-notices" aria-label="待回复提问" aria-live="polite" hidden></nav>
     <div class="compact-switcher">
@@ -1100,10 +1128,12 @@ ${dshLicense}
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
+        <button type="button" data-pick="omp" class="choice-pick" aria-label="派给 OMP"><span class="pick-medal" id="choice-omp" aria-hidden="true"></span><span class="pick-name">派给 OMP<small>oh-my-pi</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
       <div id="choice-speed" class="choice-foot">
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
         <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}设置 DSH 思考强度</button>
+        <button id="choice-omp-settings" type="button" data-executor="omp" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}设置 OMP 思考强度</button>
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>

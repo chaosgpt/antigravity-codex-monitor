@@ -17,7 +17,7 @@
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
 > **Stop guessing what your background CLI agent is doing.**<br>
-> Dispatch coding, refactoring, and test runs straight from **Google Antigravity** to your local **Codex CLI** or **DeepSeek Harness (DSH)**—watch live commands, syntax-highlighted diffs, adaptive progress bars, and token usage in the side pane, **steer tasks mid-turn**, and answer agent questions right inside the card.
+> Dispatch coding, refactoring, and test runs straight from **Google Antigravity** to your local **Codex CLI**, **DeepSeek Harness (DSH)** or **OMP**—watch live commands, syntax-highlighted diffs, adaptive progress bars, and token usage in the side pane, **steer tasks mid-turn**, and answer agent questions right inside the card.
 
 During a task, the panel reads local state about every 0.8 seconds. When idle, it gradually backs off to 4.8 seconds. Hiding the panel pauses polling, and reopening it requests fresh state immediately. These reads use **no extra model tokens**. Built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity client updates never break your setup.
 
@@ -57,30 +57,30 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 
 ### 2. Two-Way Control & Fine-Grained Model Routing (Expanded in v2.6)
 
-- **Codex & DSH in One Panel**<br>
-  Only have one executor installed? Your first task in a new chat launches immediately with zero extra prompts. Have both? Pick once per chat and switch anytime from the header or by telling Antigravity *"route future tasks to DSH / Codex"*. Write dispatches run with full access by default (configurable to workspace-only sandboxing), while read-only reviews stay strictly read-only.
+- **Codex / DSH / OMP in One Panel**<br>
+  Only have one executor installed? Your first task in a new chat launches immediately with zero extra prompts. Have several? Pick once per chat and switch anytime from the header or by telling Antigravity *"route future tasks to DSH / OMP / Codex"*. Write dispatches run with full access by default (configurable to workspace-only sandboxing), while read-only reviews stay strictly read-only. **OMP** runs through its native `rpc-ui` protocol in write and `read-only` modes—a `read-only` dispatch denies the write and execute tools outright and raises a panel approval card for every shell command outside a fixed allowlist—and has its own model / thinking-level settings and subagent toggle.
 - **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
-  - **Course-correct without restarting**: Inject guidance into a running Codex or DSH task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
+  - **Course-correct without restarting**: Inject guidance into a running Codex, DSH or OMP task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
   - **Answer questions inline**: Jump from the top banner straight to open executor questions, pick options or type free-text answers (or pre-draft while the task runs), and track delivery confirmation persistently.
   - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
-- **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
-  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults (or unbound new-chat defaults) from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Includes a per-chat **Codex Fast** toggle and a per-chat / per-dispatch **Allow subagent calls** (`dsh_allow_subagents`) toggle for DSH.
+- **Two-Mode Model Control, Codex Fast & DSH / OMP Subagent Toggle**<br>
+  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model**, **DSH model** or **OMP model** in the toolbar to **Customize** to pick conversation defaults (or unbound new-chat defaults) from your live local catalog, or pass per-dispatch `codex_model`, cross-provider `dsh_model` (`provider/model`) or an OMP `omp_model` (`provider/model`). Includes a per-chat **Codex Fast** toggle, a per-chat / per-dispatch **Allow subagent calls** (`dsh_allow_subagents`) toggle for DSH, and the matching `omp_allow_subagents` toggle for OMP.
 - **Event-Driven Automatic Follow-Up**<br>
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 - **Built-In Proactive Delegation Rules**<br>
-  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex or DSH—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
+  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex, DSH or OMP—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
 
 ### 3. Safe Concurrency & Effortless Maintenance
 
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
   - **Concurrent Git worktrees**: Split frontend and backend work into parallel dispatches from a single Antigravity chat—new write tasks automatically spin up isolated Git worktrees carrying over your **uncommitted edits/deletions/new files** and **initialized submodules** (Git 2.42+ required before a repo's first commit), or promote seamlessly from a read-only inspection into an isolated writable checkout.
-  - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
+  - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across all executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
 
 ### Automatic Reasoning Effort Matching
 
-The bundled `codex-worker` skill matches reasoning effort to each task's complexity (honoring your panel lock or explicit prompt override first, and mapping tiers automatically for DSH models):
+The bundled `codex-worker` skill matches reasoning effort to each task's complexity (honoring your panel lock or explicit prompt override first, and mapping tiers automatically for DSH and OMP models):
 
 | Effort Tier | Best For | Behavior |
 | :--- | :--- | :--- |
@@ -97,7 +97,7 @@ The bundled `codex-worker` skill matches reasoning effort to each task's complex
 ### Prerequisites
 1. **Google Antigravity 2.x** desktop app
 2. **Python 3.10+** (the UI is precompiled into a single `app.html`—**no Node.js required**)
-3. **At least one local executor**: official **Codex CLI** (signed in) or **DeepSeek Harness** (`dsh headless` configured)
+3. **At least one local executor**: official **Codex CLI** (signed in), **DeepSeek Harness** (`dsh headless` configured) or **OMP** (`omp` runnable locally)
 
 > 💡 **Panel Language & Codex Desktop FAQ**:
 > - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
@@ -191,7 +191,7 @@ After installing, updating, or editing `mcp_config.json`, reload the server in 3
 ## Advanced Configuration & Troubleshooting
 
 ### Optional: Customizing Global Delegation Rules
-The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex or DSH. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
+The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex, DSH or OMP. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
 
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
@@ -202,6 +202,7 @@ Add any of these under `env` in the MCP entry launching `server.py` inside `~/.g
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | Absolute path to a portable Codex CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | Absolute path to a portable DSH CLI binary | Auto-detected |
+| `ANTIGRAVITY_MONITOR_OMP_PATH` | Absolute path to a portable OMP CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override panel Codex policy (`inherit_only` or `allow_override`) | Follow configuration (editable in panel) |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a specific Codex model for Monitor dispatches | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
@@ -250,7 +251,7 @@ antigravity-codex-monitor/
 │   ├── dispatch_workspace.py        # Isolated Git worktrees, submodule carryover & scratch dirs
 │   ├── dispatch_status.py           # Per-dispatch status summary & paged final-reply reader
 │   ├── dispatch_log.py              # Dispatch log maintenance, cancellation & archiving
-│   ├── model_catalog.py             # Live local Codex & multi-provider DSH model catalogs
+│   ├── model_catalog.py             # Live local Codex, multi-provider DSH & OMP model catalogs
 │   ├── executables.py               # Windows / macOS / Linux binary auto-detection
 │   ├── conversation_delete.py       # Two-step scope preview & permanent session deletion
 │   ├── updates.py                   # Opt-in release check & safe in-place updater

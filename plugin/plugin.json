@@ -2,11 +2,11 @@
   "name": "antigravity-codex-monitor",
   "displayName": "antigravity-codex-monitor",
   "version": "2.7.1",
-  "description": "Choose Codex or DeepSeek Harness per conversation and watch tasks, commands and results in the Antigravity side pane.",
+  "description": "Choose Codex, DeepSeek Harness or OMP per conversation and watch tasks, commands and results in the Antigravity side pane.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Codex Monitor side pane",
-    "Choose Codex or DSH for a scoped task and watch it live",
+    "Choose Codex, DSH or OMP for a scoped task and watch it live",
     "Review the latest Codex execution diff and test results"
   ],
   "license": "MIT",

@@ -353,5 +353,17 @@
   "插队指令已提交，将在下一步介入。": "Steer submitted; it will apply at the next step.",
   "未收到匹配的插队回执，请重试": "No matching steer receipt received. Try again.",
   "输入插队补充指令，将在下一步介入…": "Enter a mid-turn steer instruction for the next step…",
-  "插队已送达": "Steer delivered"
+  "插队已送达": "Steer delivered",
+  "派给 OMP": "Send to OMP",
+  "设置 OMP 思考强度": "Set OMP reasoning effort",
+  "OMP 思考强度 ": "OMP reasoning effort: ",
+  "OMP 模型": "OMP model",
+  "等待 OMP 返回首条活动…": "Waiting for the first OMP event…",
+  "等待 OMP 下一步": "Waiting for OMP…",
+  "已派给 OMP，等待第一条执行记录…": "Sent to OMP. Waiting for the first event…",
+  "OMP 正在整理执行结果...": "OMP is preparing the result…",
+  "等待 Codex 下一步": "Waiting for Codex…",
+  "已派给 Codex，等待第一条执行记录…": "Sent to Codex. Waiting for the first event…",
+  "关闭后，本对话的 OMP 任务将禁用子代理工具（单次派单可动态覆盖）。": "When off, OMP dispatches in this chat disable subagent tools (overridable per dispatch).",
+  "OMP 未提供原文件状态，无法区分新建或覆盖。": "OMP did not report whether the file already existed."
 }

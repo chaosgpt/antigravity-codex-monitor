@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from threading import Lock
 
+import codex_paths
 import dispatch_workspace
 import dsh_control
 import executables
@@ -166,6 +167,100 @@ def dsh_models(conversation, cwd=""):
     if result.returncode or len(result.stdout) > MAX_BYTES:
         raise ValueError(localize("模型目录暂不可用"))
     return json.loads(result.stdout)
+
+
+OMP_TTL = 60
+_omp_cache = {}
+
+
+def omp_config_paths(directory):
+    """The config layers omp reads for a catalog: the agent dir plus project overlays."""
+    paths = [codex_paths.omp_home() / "config.yml", codex_paths.omp_home() / "models.yml"]
+    project = Path(directory)
+    for parent in (project, *project.parents):
+        paths.append(parent / ".omp" / "config.yml")
+    return paths
+
+
+def omp_configured_model(cli, directory, env):
+    try:
+        # `config list` is far larger than the frame budget, so read the one key.
+        result = subprocess.run([cli, "config", "get", "modelRoles", "--json"], cwd=directory, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode or len(result.stdout) > MAX_BYTES:
+            return ""
+        settings = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    value = settings.get("value") if isinstance(settings, dict) else None
+    role = (value or {}).get("default") if isinstance(value, dict) else None
+    if not isinstance(role, str):
+        return ""
+    # A role value carries an optional `:level` thinking suffix.
+    base, _, level = role.rpartition(":")
+    if base and level in ("minimal", "low", "medium", "high", "xhigh", "max", "auto", "off"):
+        return base
+    return role
+
+
+def omp_models(conversation, cwd=""):
+    """The local omp model catalog, cached and invalidated by the config file signatures."""
+    directory = project_directory(conversation, cwd) or Path.cwd()
+    cli = executables.executable("omp")
+    if not cli:
+        raise ValueError(localize("未找到 OMP 启动程序"))
+    env = routing.codex_environment()
+    paths = [Path(cli), *omp_config_paths(directory)]
+    key = (tuple(signature(path) for path in paths),
+           env.get("PI_CODING_AGENT_DIR"), env.get("OMP_PROFILE"), str(directory))
+    cached = _omp_cache.get(key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+    result = subprocess.run([cli, "models", "--json"], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or len(result.stdout) > MAX_BYTES * 8:
+        raise ValueError(localize("模型目录暂不可用"))
+    try:
+        catalog = json.loads(result.stdout)
+    except ValueError as exc:
+        raise ValueError(localize("模型目录暂不可用")) from exc
+    entries = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(localize("模型目录格式无效"))
+    configured = omp_configured_model(cli, directory, env)
+    models = {}
+    size = len('{"models": []}')
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        selector = item.get("selector")
+        try:
+            model = routing.normalize_model(selector)
+        except ValueError:
+            continue
+        if not model or model in models:
+            continue
+        name = item.get("name")
+        thinking = item.get("thinking")
+        efforts = [level for level in (thinking if isinstance(thinking, list) else [])[:MAX_EFFORTS]
+                   if isinstance(level, str) and 0 < len(level) <= 64]
+        row = dict(model=model, displayName=name[:160] if isinstance(name, str) and name else model,
+                   efforts=efforts)
+        if isinstance(item.get("provider"), str):
+            row["provider"] = item["provider"]
+        if configured and model == configured:
+            row["configured"] = True
+        size += len(json.dumps(row)) + (2 if models else 0)
+        if size > MAX_BYTES or len(models) >= MAX_MODELS:
+            break
+        models[model] = row
+    models = list(models.values())
+    if len(_omp_cache) >= 32:
+        _omp_cache.pop(next(iter(_omp_cache)))
+    _omp_cache[key] = (time.monotonic() + OMP_TTL, models)
+    return models
 
 
 async def project_tier(request, cwd):

@@ -26,6 +26,11 @@ def dsh_home(env=None, *, cwd=None, resolve=True):
     return _data_home("DSH_HOME", "~/.dsh", env, cwd=cwd, resolve=resolve)
 
 
+def omp_home(env=None, *, cwd=None, resolve=True):
+    # omp calls this the agent directory; PI_CODING_AGENT_DIR moves it.
+    return _data_home("PI_CODING_AGENT_DIR", "~/.omp/agent", env, cwd=cwd, resolve=resolve)
+
+
 def monitor_connection(config):
     """Find the installer-owned registration, including the original unversioned entry."""
     for name, entry in config.get("mcpServers", {}).items():
@@ -44,10 +49,12 @@ def codex_environment():
     # The dispatch clients use their own auth stores. Only Monitor settings from the
     # host's namespace are part of the dispatch environment.
     settings = {"ANTIGRAVITY_SCRATCH_DIR", *("ANTIGRAVITY_MONITOR_" + suffix for suffix in (
-        "CODEX_PATH", "DSH_PATH", "CODEX_MODEL", "CODEX_MODEL_POLICY", "CODEX_TRANSPORT",
+        "CODEX_PATH", "DSH_PATH", "OMP_PATH", "CODEX_MODEL", "CODEX_MODEL_POLICY", "CODEX_TRANSPORT",
         "DSH_EFFORT", "DSH_STORED_AUTH", "PYTHON", "VERIFY_READ_ONLY", "WRITE_SANDBOX"))}
     env = {key: os.environ[key] for key in os.environ if "ANTIGRAVITY" not in key.upper() or key.upper() in settings}
     env["CODEX_HOME"] = str(codex_home())
     if env.get("DSH_HOME"):
         env["DSH_HOME"] = str(dsh_home())
+    if env.get("PI_CODING_AGENT_DIR"):
+        env["PI_CODING_AGENT_DIR"] = str(omp_home())
     return env

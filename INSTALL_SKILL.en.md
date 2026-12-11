@@ -13,7 +13,7 @@ python3 -m pip install -r requirements.txt
 python3 install.py doctor --lang en --json
 ```
 
-Check that the report lists a Python interpreter with MCP and at least one working executor, Codex CLI or DeepSeek Harness. For a portable CLI, set `ANTIGRAVITY_MONITOR_CODEX_PATH` or `ANTIGRAVITY_MONITOR_DSH_PATH` to its absolute executable path in the Monitor MCP environment. For Codex, check the local sign-in with `codex login status`. A standalone `codex-worker` skill reported by the installer is preserved.
+Check that the report lists a Python interpreter with MCP and at least one working executor: Codex CLI, DeepSeek Harness or OMP. For a portable CLI, set `ANTIGRAVITY_MONITOR_CODEX_PATH`, `ANTIGRAVITY_MONITOR_DSH_PATH` or `ANTIGRAVITY_MONITOR_OMP_PATH` to its absolute executable path in the Monitor MCP environment. For Codex, check the local sign-in with `codex login status`. A standalone `codex-worker` skill reported by the installer is preserved.
 
 ## Install or upgrade
 

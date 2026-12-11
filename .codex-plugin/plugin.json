@@ -1,7 +1,7 @@
 {
   "name": "antigravity-codex-monitor",
   "version": "2.7.1",
-  "description": "Dispatch, steer, and monitor local Codex CLI or DeepSeek Harness tasks with live diffs, event follow-up, and token usage inside Antigravity.",
+  "description": "Dispatch, steer, and monitor local Codex CLI, DeepSeek Harness or OMP tasks with live diffs, event follow-up, and token usage inside Antigravity.",
   "license": "MIT",
   "author": "Lyl101010",
   "repository": "https://github.com/Lyl101010/antigravity-codex-monitor",
@@ -20,14 +20,14 @@
     "displayName": "Antigravity Codex Monitor",
     "developerName": "Lyl101010",
     "category": "Development & Workflow",
-    "shortDescription": "Dispatch, steer, and monitor Codex or DSH tasks live in Antigravity.",
-    "longDescription": "Native MCP App side-pane monitor to dispatch, steer mid-turn, answer questions, and watch live commands, diffs, and token usage across Codex CLI and DeepSeek Harness in Antigravity.",
+    "shortDescription": "Dispatch, steer, and monitor Codex, DSH or OMP tasks live in Antigravity.",
+    "longDescription": "Native MCP App side-pane monitor to dispatch, steer mid-turn, answer questions, and watch live commands, diffs, and token usage across Codex CLI, DeepSeek Harness and OMP in Antigravity.",
     "capabilities": [
-      "Per-conversation Codex CLI and DeepSeek Harness routing",
+      "Per-conversation Codex CLI, DeepSeek Harness and OMP routing",
       "Live commands, syntax-highlighted file reads, diffs, and token usage",
       "Mid-turn steer, in-card question replies, and multi-turn session recovery",
       "Zero-poll event sidecar follow-up and isolated Git worktree concurrency",
-      "Cross-provider model picker, Codex Fast toggle, and DSH subagent controls"
+      "Cross-provider model picker, Codex Fast toggle, and DSH / OMP subagent controls"
     ],
     "websiteURL": "https://github.com/Lyl101010/antigravity-codex-monitor",
     "privacyPolicyURL": "https://github.com/Lyl101010/antigravity-codex-monitor/blob/main/SECURITY.md",
