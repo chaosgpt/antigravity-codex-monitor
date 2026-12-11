@@ -82,7 +82,10 @@ def _panel_context(conversation, cwd=""):
     if conversation and context:
         if cwd:
             context["catalog_cwd"] = cwd
-        if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
+        # `configured_fast` prices the Codex speed control, so read it only when Codex
+        # is installed and a Codex dispatch could actually be submitted next.
+        if (context["executors"]["codex"]["available"]
+                and (context["pending_choice"] or context["route_executor"] in (None, "codex"))):
             pending = context["pending_choice"]
             context["configured_fast"] = model_catalog.configured_fast(
                 conversation, pending["cwd"] if pending else cwd, pending, cli=cli)
@@ -145,8 +148,7 @@ def _state_error(exc):
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
     description=(
-        "Open or restore this conversation's Monitor, submit a new Codex or DSH dispatch, or switch its follow-up "
-        "mode. "
+        "Open or restore this conversation's Monitor, submit a new Codex, DSH or OMP dispatch, or switch its follow-up mode. "
         "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
         "receipt, which identifies the actual executor and status. The first dispatch uses the chat's default "
         "or the sole available executor. Ask mode with both available requires a panel choice. "
@@ -194,6 +196,12 @@ def open_codex_monitor(
     dsh_allow_subagents: Annotated[
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
+    omp_model: Annotated[
+        str | None, Field(description="Exact OMP model selector (provider/model), for an authorized override. Null uses the configured selection.")
+    ] = None,
+    omp_allow_subagents: Annotated[
+        bool | None, Field(description="OMP subagent permission for this dispatch. Null uses the saved setting.")
+    ] = None,
     workspace_mode: Annotated[
         str | None, Field(description="Suggestion for Git writes in Auto only. Use 'worktree' for parallel or risky work. 'in-place', 'auto' or null allow in-place edits only when idle. Fixed workspace settings are respected.")
     ] = None,
@@ -208,6 +216,7 @@ def open_codex_monitor(
                                                      effort, resume_session_id, codex_speed, codex_model,
                                                      followup_mode=followup_mode, dsh_model=dsh_model,
                                                      dsh_allow_subagents=dsh_allow_subagents,
+                                                     omp_model=omp_model, omp_allow_subagents=omp_allow_subagents,
                                                      workspace_mode=workspace_mode, dsh_mode=dsh_mode,
                                                      goal_rounds=goal_rounds, report_minutes=report_minutes),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
@@ -271,11 +280,18 @@ def continue_monitor_dispatch(
     dsh_allow_subagents: Annotated[
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
+    omp_model: Annotated[
+        str | None, Field(description="Exact OMP model selector (provider/model), for an authorized override. Null uses the configured selection.")
+    ] = None,
+    omp_allow_subagents: Annotated[
+        bool | None, Field(description="OMP subagent permission for this dispatch. Null uses the saved setting.")
+    ] = None,
 ) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
     return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
-        codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents),
+        codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
+        omp_model=omp_model, omp_allow_subagents=omp_allow_subagents),
         conversation_id, focus_dispatch_id=child)
 
 
@@ -288,7 +304,7 @@ if len("mcp_antigravity-codex-monitor_monitor_" + STEER_DISPATCH_TOOL) > 64:
     name=STEER_DISPATCH_TOOL,
     title="插队发送回复 / Steer running task",
     description=(
-        "Send a steer or queued follow-up to a running Codex or DSH turn. With fallback='continue', a finished "
+        "Send a steer or queued follow-up to a running Codex, DSH or OMP turn. With fallback='continue', a finished "
         "turn starts a child dispatch. Use reply_to_monitor_question for structured answers. "
         "Reuse steer_id with the same request to retrieve its receipt without delivering another message."
     ),
@@ -531,11 +547,10 @@ async def manage_codex_cli_update(
 
 @mcp.tool(
     name="install_monitor_update",
-    title="安装所选 Monitor 正式版 / Install selected Monitor release",
+    title="官方安装包已禁用 / Official package installation disabled",
     description=(
-        "Panel-UI-only tool (visibility=['app']). Download and install the exact release selected by the user in "
-        "an installed Monitor panel. Use check_monitor_update to look up releases. Installation requires idle "
-        "dispatches and a current panel version."
+        "Panel-UI-only compatibility tool (visibility=['app']). Official package installation is disabled for this "
+        "OMP fork. Use check_monitor_update for official release notes."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -567,7 +582,7 @@ async def dismiss_monitor_upgrade(
     name="cancel_monitor_dispatch",
     title="中止本单任务 / Stop task",
     description=(
-        "Stop one active or queued Codex or DSH dispatch, or withdraw a pending dispatch. Agents must pass its "
+        "Stop one active or queued Codex, DSH or OMP dispatch, or withdraw a pending dispatch. Agents must pass its "
         "dispatch_id and current conversation_id. Panel history calls use the run_token for the selected "
         "dispatch."
     ),
@@ -760,7 +775,7 @@ def get_monitor_text(
 
 def _dispatch_message(receipt, route):
     job_id = receipt["dispatch_id"]
-    executor = {"codex": "Codex", "dsh": "DSH"}.get(receipt["executor"])
+    executor = routing.EXECUTOR_LABELS.get(receipt["executor"])
     status = {"pending": localize("等待选择执行器"), "running": localize("执行中"), "completed": localize("已完成"),
               "failed": localize("执行失败"), "aborted": localize("已中止")}.get(receipt["status"], receipt["status"])
     actual = f"{executor} · {status}" if executor else status
@@ -940,13 +955,13 @@ def _defaults_result(action, conversation_id, cwd):
         "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
         "per-dispatch settings. "
         "Persist one executor's model defaults for future conversations from either panel. "
-        "Use save_codex_model_settings or save_dsh_model_settings for the current chat."
+        "Use save_codex_model_settings or save_dsh_model_settings or save_omp_model_settings for the current chat."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def save_new_chat_models(
-    executor: Annotated[str, Field(description="Executor whose defaults will apply to future conversations: codex or dsh.")],
+    executor: Annotated[str, Field(description="Executor whose defaults will apply to future conversations: codex, dsh or omp.")],
     policy: Annotated[
         str | None, Field(description="Model override policy: inherit_only or allow_override. Null preserves the saved value.")
     ] = None,
@@ -957,7 +972,7 @@ def save_new_chat_models(
         str | None, Field(description="Default reasoning effort for new chats. Empty restores automatic selection. Null preserves the saved value.")
     ] = None,
     allow_subagents: Annotated[
-        bool | None, Field(description="Whether to allow DSH subagents. Null preserves the saved permission.")
+        bool | None, Field(description="Whether to allow DSH or OMP subagents. Null preserves the saved permission.")
     ] = None,
     speed: Annotated[
         str | None, Field(description="Default Codex speed for new chats: inherit, standard, or fast. Null preserves the saved value.")
@@ -975,7 +990,7 @@ def save_new_chat_models(
     title="保存新对话全局默认配置 / Save new chat global defaults",
     description=(
         "Panel-UI-only tool (visibility=['app']). Persist machine-wide defaults for future conversations: "
-        "default_executor (ask, codex, dsh), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast)."
+        "default_executor (ask, codex, dsh, omp), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast)."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -987,7 +1002,7 @@ def save_global_defaults(
         bool, Field(description="One-time opt-in to group past DSH sessions. Chat scope covers related projects. Defaults cover all projects.")
     ] = False,
     default_executor: Annotated[
-        str | None, Field(description="Default executor for new chats: ask, codex, or dsh. Null preserves the saved value.")
+        str | None, Field(description="Default executor for new chats: ask, codex, dsh, or omp. Null preserves the saved value.")
     ] = None,
     workspace_mode: Annotated[
         str | None, Field(description="Default workspace mode for new chats: auto, worktree or in-place. Null preserves the saved value.")
@@ -1039,6 +1054,69 @@ def save_workspace_mode(
 ) -> CallToolResult:
     return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode),
                          conversation_id, cwd=cwd)
+
+
+@mcp.tool(
+    name="save_omp_model_settings",
+    title="确认 OMP 模型设置 / Confirm OMP model settings",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch settings. "
+        "Atomically persist the current conversation's OMP policy, model selector, thinking level, and subagent "
+        "permission. Use save_codex_model_settings for Codex, save_dsh_model_settings for DSH and "
+        "save_new_chat_models for future conversations."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def save_omp_model_settings(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    policy: Annotated[
+        str | None, Field(description="Model override policy: inherit_only or allow_override. Null preserves the saved value.")
+    ] = None,
+    model: Annotated[
+        str | None, Field(description="Exact OMP model selector, e.g. provider/model. Empty clears it. Null preserves the saved model.")
+    ] = None,
+    effort: Annotated[
+        str | None, Field(description="OMP thinking level to save. Empty restores automatic selection. Null preserves the saved value.")
+    ] = None,
+    allow_subagents: Annotated[
+        bool | None, Field(description="Whether to allow OMP subagents. Null preserves the saved permission.")
+    ] = None,
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
+    return _route_result(lambda: routing.save_omp_model_settings(conversation_id, policy=policy, model=model,
+                                                                 effort=effort, allow_subagents=allow_subagents),
+                         conversation_id, cwd=cwd)
+
+
+LIST_OMP_MODELS_TOOL = "list_omp_models"
+if len("mcp_antigravity-codex-monitor_monitor_" + LIST_OMP_MODELS_TOOL) > 64:
+    raise ValueError("Monitor list omp models tool exceeds the host name limit")
+
+
+@mcp.tool(
+    name=LIST_OMP_MODELS_TOOL,
+    title="读取 OMP 模型目录 / Read OMP model catalog",
+    description=(
+        "Read model selectors and their supported thinking levels from the local OMP model catalog. Use "
+        "list_codex_models or list_dsh_models for the other executors."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+async def list_omp_models(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
+    try:
+        models = await asyncio.to_thread(model_catalog.omp_models, conversation_id, cwd)
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
+                              structuredContent={"models": models})
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        message = localize("模型目录暂不可用")
+        return CallToolResult(content=[TextContent(type="text", text=message)],
+                              structuredContent={"models": [], "error": message}, isError=True)
 
 
 @mcp.tool(
@@ -1165,7 +1243,7 @@ def cancel_pending_dispatch(
 )
 def confirm_monitor_dispatch(
     dispatch_id: Annotated[str, Field(description="ID of the pending dispatch. Reuse it to recover the existing receipt.")],
-    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh or omp.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     codex_speed: Annotated[
@@ -1184,7 +1262,7 @@ def confirm_monitor_dispatch(
     name="set_monitor_executor",
     title="更改后续执行器 / Change the next executor",
     description=(
-        "Select Codex or DSH for new dispatches in this conversation, including before the first launch "
+        "Select Codex, DSH, or OMP for new dispatches in this conversation, including before the first launch "
         "when the chat has a fixed default. Ask mode requires the first choice in the panel, as does any "
         "pending dispatch. Active tasks and native continuations keep their executor. If the switch fails, "
         "stop and report the error. Do not submit the task to the default executor."
@@ -1193,7 +1271,7 @@ def confirm_monitor_dispatch(
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def set_monitor_executor(
-    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh or omp.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:

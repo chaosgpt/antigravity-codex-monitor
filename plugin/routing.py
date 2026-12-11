@@ -22,12 +22,15 @@ import run_models
 import dsh_options
 
 ROOT = pathlib.Path(__file__).resolve().parent
-EXECUTORS = ("codex", "dsh")
-DEFAULT_EXECUTORS = ("ask", "codex", "dsh")
+EXECUTORS = ("codex", "dsh", "omp")
+# Executors whose dispatches are grouped into one card per native session.
+NATIVE_SESSION_EXECUTORS = ("dsh", "omp")
+DEFAULT_EXECUTORS = ("ask", *EXECUTORS)
 WORKSPACE_MODES = ("auto", "in-place", "worktree")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
 SCHEMA_VERSION = 20
+OMP_SCHEMA_VERSION = 1
 
 
 def now_ms():
@@ -77,8 +80,7 @@ def worker_database():
     with closing(sqlite3.connect(path, timeout=12)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        ready = (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and
-                 db.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
+        ready = _schema_ready(db) and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         token = _worker_db.set((path, db) if ready else None)
         try:
             yield
@@ -154,9 +156,25 @@ def connection(write=False):
             db.close()
 
 
+def _omp_schema_ready(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='omp_schema_meta'").fetchone():
+        return False
+    row = db.execute("SELECT version FROM omp_schema_meta WHERE id=1").fetchone()
+    return row is not None and row[0] >= OMP_SCHEMA_VERSION
+
+
+def _schema_ready(db):
+    return db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION and _omp_schema_ready(db)
+
+
 def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
-        return
+    if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        _ensure_upstream_schema(db)
+    if not _omp_schema_ready(db):
+        _migrate_omp_schema(db)
+
+
+def _ensure_upstream_schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -328,6 +346,42 @@ def _ensure_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
+def _migrate_omp_schema(db):
+    # Legacy OMP databases skipped the upstream v16 context_action migration.
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+    for name, kind in (("context_action", "TEXT"), ("requested_omp_model", "TEXT"), ("requested_omp_allow_subagents", "INTEGER")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+    # Preserve the separate Codex and DSH settings tables and store OMP in
+    # the executor-keyed tables.
+    db.execute("""CREATE TABLE IF NOT EXISTS executor_settings (
+        conversation TEXT NOT NULL, executor TEXT NOT NULL,
+        policy TEXT NOT NULL DEFAULT 'inherit_only', model TEXT, effort TEXT,
+        allow_subagents INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(conversation,executor))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS executor_launch_settings (
+        id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, executor TEXT NOT NULL,
+        model TEXT, effort TEXT, allow_subagents INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(id,executor))""")
+    # Seed existing presets while preserving any rows from the original OMP migration.
+    db.execute("""INSERT OR IGNORE INTO executor_settings(conversation,executor,policy,model,effort)
+        SELECT conversation,'codex',policy,model,effort FROM conversation_settings""")
+    db.execute("""INSERT OR IGNORE INTO executor_settings(conversation,executor,policy,model,effort,allow_subagents)
+        SELECT conversation,'dsh',policy,model,effort,allow_subagents FROM dsh_settings""")
+    # A requested Codex model belongs to Codex alone. The v5 trigger only named
+    # DSH, so an omp dispatch carrying one would have been accepted silently.
+    for name, operation in (("insert", "INSERT"),
+                            ("update", "UPDATE OF requested_codex_model, launch_codex_model, executor, status")):
+        db.execute(f"DROP TRIGGER IF EXISTS jobs_model_{name}")
+        db.execute(f"""CREATE TRIGGER jobs_model_{name} BEFORE {operation} ON jobs
+            WHEN NEW.requested_codex_model <> '' AND
+              (NEW.executor <> 'codex' OR (NEW.status = 'running' AND NEW.launch_codex_model IS NULL))
+            BEGIN SELECT RAISE(ABORT, 'invalid explicit Codex model dispatch'); END""")
+    db.execute("""CREATE TABLE IF NOT EXISTS omp_schema_meta (
+        id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)""")
+    db.execute("INSERT OR REPLACE INTO omp_schema_meta(id,version) VALUES (1,?)", (OMP_SCHEMA_VERSION,))
+
+
 def migrate_questions(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
     for name in ("native_session_id", "native_turn_id", "native_rollout_path", "transport_kind", "interaction_revision"):
@@ -382,7 +436,7 @@ def migrate_existing_database():
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
     with connection() as db:
-        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
+        needs_migration = db is not None and not _schema_ready(db)
     if needs_migration:
         with connection(write=True):
             pass
@@ -609,6 +663,9 @@ def snapshot_model_settings(db, conversation):
     db.execute("""INSERT OR IGNORE INTO dsh_settings(conversation,policy,model,effort,allow_subagents)
         SELECT ?,coalesce(p.policy,'inherit_only'),p.model,p.effort,coalesce(p.allow_subagents,1) FROM (SELECT 1)
         LEFT JOIN new_chat_model_settings p ON p.executor='dsh'""", (conversation,))
+    db.execute("""INSERT OR IGNORE INTO executor_settings(conversation,executor,policy,model,effort,allow_subagents)
+        SELECT ?,'omp',coalesce(p.policy,'inherit_only'),p.model,p.effort,coalesce(p.allow_subagents,1)
+        FROM (SELECT 1) LEFT JOIN new_chat_model_settings p ON p.executor='omp'""", (conversation,))
 
 
 def dsh_conversation_settings(db, conversation):
@@ -620,10 +677,45 @@ def dsh_conversation_settings(db, conversation):
     return tuple(row) if row else ("inherit_only", None, None, 1)
 
 
+def executor_conversation_settings(db, conversation, executor):
+    """One executor's saved preset: (policy, model, effort, allow_subagents)."""
+    if db is None:
+        return "inherit_only", None, None, 1
+    if executor == "codex":
+        policy, model, effort, _speed = conversation_settings(db, conversation)
+        return policy, model, effort, 1
+    if executor == "dsh":
+        return dsh_conversation_settings(db, conversation)
+    row = db.execute("""SELECT policy,model,effort,allow_subagents FROM executor_settings
+        WHERE conversation=? AND executor=?""", (conversation, executor)).fetchone()
+    return tuple(row) if row else ("inherit_only", None, None, 1)
+
+
 def require_dsh_override(policy):
     if policy != "allow_override":
         raise ModelPolicyError("model_override_locked",
             localize("DSH 模型当前跟随配置。请在面板的 DSH 模型设置中开启「自定义」。"))
+
+
+def require_executor_override(executor, policy):
+    if executor == "codex":
+        require_override(policy)
+        return
+    label = EXECUTOR_LABELS.get(executor, executor)
+    if policy != "allow_override":
+        raise ModelPolicyError("model_override_locked",
+            localize("{0} 模型当前跟随配置。请在面板的 {0} 模型设置中开启「自定义」。", label))
+
+
+EXECUTOR_LABELS = {"codex": "Codex", "dsh": "DSH", "omp": "OMP"}
+
+
+def executor_model_field(executor):
+    return "requested_codex_model" if executor == "codex" else f"requested_{executor}_model"
+
+
+def executor_subagent_field(executor):
+    return None if executor == "codex" else f"requested_{executor}_allow_subagents"
 
 
 def conversation_settings(db, conversation):
@@ -700,6 +792,13 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         if executor != "dsh":
             raise ModelPolicyError("model_requires_dsh", localize("本单指定了 DSH 模型，请切换到 DSH 或移除 DSH 模型参数。"))
         require_dsh_override(dsh_policy)
+    requested_omp = job["requested_omp_model"] if "requested_omp_model" in job.keys() else None
+    omp_policy, omp_panel_model, omp_panel_effort, omp_panel_allow = executor_conversation_settings(
+        db, job["conversation"], "omp")
+    if requested_omp:
+        if executor != "omp":
+            raise ModelPolicyError("model_requires_omp", localize("本单指定了 OMP 模型，请切换到 OMP 或移除 OMP 模型参数。"))
+        require_executor_override("omp", omp_policy)
     if not job["parent_dispatch_id"]:
         check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "dsh" and not retry:
@@ -709,6 +808,13 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         launch_allow = dsh_panel_allow if requested_allow is None else requested_allow
         db.execute("""INSERT INTO dsh_launch_settings(id,model,effort,allow_subagents)
             VALUES (?,?,?,?)""", (job_id, launch_model, launch_effort, launch_allow))
+    if executor == "omp" and not retry:
+        launch_model = requested_omp or (omp_panel_model if omp_policy == "allow_override" else None)
+        launch_effort = None if requested_omp else omp_panel_effort
+        requested_allow = job["requested_omp_allow_subagents"] if "requested_omp_allow_subagents" in job.keys() else None
+        launch_allow = omp_panel_allow if requested_allow is None else requested_allow
+        db.execute("""INSERT INTO executor_launch_settings(id,executor,model,effort,allow_subagents)
+            VALUES (?,'omp',?,?,?)""", (job_id, launch_model, launch_effort, launch_allow))
     if executor == "codex" and not retry:
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (job["requested_speed"] or speed, job_id))
         # A one-off model owns its submitted effort. Never apply the chat's
@@ -789,6 +895,30 @@ def continuation_session(executor, trace, native_session_id=None, resume=None):
     return sid
 
 
+def native_rollout_path(conversation, executor, session):
+    """The session file a continuation should resume from, when it is still on disk.
+
+    omp records one absolute transcript path per native session. Resuming by that
+    path keeps a continuation working after the checkout moved into another worktree,
+    which a session id resolved relative to the current directory would not.
+    """
+    if not session:
+        return None
+    with connection() as db:
+        if db is None:
+            return None
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 9:
+            return None
+        registered = " OR native_session_id=?" if version >= 9 else ""
+        args = [conversation, executor, session, session] + ([session] if registered else [])
+        row = db.execute(f"""SELECT native_rollout_path FROM jobs
+            WHERE conversation=? AND executor=? AND native_rollout_path IS NOT NULL
+              AND (resume=? OR json_extract(trace,'$.session_id')=?{registered})
+            ORDER BY (status='running') DESC, updated DESC, rowid DESC LIMIT 1""", tuple(args)).fetchone()
+        return row[0] if row else None
+
+
 def _resolve_lineage_workdir(db, row, trace=None):
     visited = set()
     current = row
@@ -822,18 +952,21 @@ class ParentRevisionError(ValueError):
 
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None):
+                      dsh_model=None, dsh_allow_subagents=None,
+                      omp_model=None, omp_allow_subagents=None):
     reap_interrupted()
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
-            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents)
+            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
+            omp_model=omp_model, omp_allow_subagents=omp_allow_subagents)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, from_question=False):
+                             dsh_model=None, dsh_allow_subagents=None,
+                             omp_model=None, omp_allow_subagents=None, from_question=False):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -848,9 +981,11 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         raise ValueError(localize("无效的 Codex 速度"))
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    omp_model = normalize_model(omp_model)
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
-    if codex_model and dsh_model:
-        raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
+    omp_allow_flag = normalize_bool_flag(omp_allow_subagents)
+    if sum(bool(value) for value in (codex_model, dsh_model, omp_model)) > 1:
+        raise ValueError(localize("单次派单不能同时指定 Codex、DSH 和 OMP 模型"))
     parent = db.execute("SELECT * FROM jobs WHERE id=? AND conversation=?",
                         (parent_dispatch_id, conversation)).fetchone()
     if not parent:
@@ -865,14 +1000,16 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     spec_rest = (conversation, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag)
     old = db.execute("""SELECT conversation,prompt,origin,
                         coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),requested_speed,
-                        requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,parent_dispatch_id FROM jobs WHERE id=?""",
+                        requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,
+                        requested_omp_model,requested_omp_allow_subagents,parent_dispatch_id FROM jobs WHERE id=?""",
                      (dispatch_id,)).fetchone()
     if old:
         recorded_parent = old["parent_dispatch_id"]
         same_parent = recorded_parent == parent_dispatch_id or (
             bool(recorded_parent) and _is_lineage_ancestor(db, conversation, parent_dispatch_id, recorded_parent)
         )
-        if not same_parent or tuple(old[:len(spec_rest)]) != spec_rest:
+        spec = (*spec_rest, omp_model, omp_allow_flag)
+        if not same_parent or tuple(old[:len(spec)]) != spec:
             raise ValueError(localize("该派单 ID 已用于其他请求，请使用新的 dispatch_id"))
         return _dispatch_receipt(db, conversation, dispatch_id, replayed=True)
     waiting = from_question and parent["status"] == "running"
@@ -910,10 +1047,11 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     # produces the same structured lease conflict as any other dispatch.
     stamp = now_ms()
     db.execute("""INSERT INTO jobs (conversation,parent_dispatch_id,prompt,origin,effort,requested_speed,
-        requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,id,cwd,mode,resume,status,created,updated,panel_notified)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
+        requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,
+        requested_omp_model,requested_omp_allow_subagents,id,cwd,mode,resume,status,created,updated,panel_notified)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
         (conversation, actual_parent_id, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag,
-         dispatch_id, cwd, parent["mode"], session, stamp, stamp, int(origin == "agent")))
+         omp_model, omp_allow_flag, dispatch_id, cwd, parent["mode"], session, stamp, stamp, int(origin == "agent")))
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
     import event_followup
     if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
@@ -1240,18 +1378,16 @@ def update_forwarded_answer(db, job, *, delivered=False):
 def _steer_fallback_overrides(db, job):
     keys = set(job.keys())
     overrides = {}
-    if job["executor"] == "dsh":
-        if "requested_dsh_allow_subagents" in keys and job["requested_dsh_allow_subagents"] is not None:
-            overrides["dsh_allow_subagents"] = bool(job["requested_dsh_allow_subagents"])
-        if ("requested_dsh_model" in keys and job["requested_dsh_model"]
-                and dsh_conversation_settings(db, job["conversation"])[0] == "allow_override"):
-            overrides["dsh_model"] = job["requested_dsh_model"]
-    elif job["executor"] == "codex":
-        if ("requested_codex_model" in keys and job["requested_codex_model"]
-                and conversation_settings(db, job["conversation"])[0] == "allow_override"):
-            overrides["codex_model"] = job["requested_codex_model"]
-        if "requested_speed" in keys and job["requested_speed"] is not None:
-            overrides["codex_speed"] = job["requested_speed"]
+    executor = job["executor"]
+    if executor in ("dsh", "omp"):
+        subagents = f"requested_{executor}_allow_subagents"
+        if subagents in keys and job[subagents] is not None:
+            overrides[f"{executor}_allow_subagents"] = bool(job[subagents])
+    model = executor_model_field(executor)
+    if model in keys and job[model] and executor_conversation_settings(db, job["conversation"], executor)[0] == "allow_override":
+        overrides[f"{executor}_model"] = job[model]
+    if executor == "codex" and "requested_speed" in keys and job["requested_speed"] is not None:
+        overrides["codex_speed"] = job["requested_speed"]
     return overrides
 
 
@@ -1486,12 +1622,13 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, omp_model=None, omp_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None):
     import event_followup
     identity(conversation)
     identity(job_id)
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    omp_model = normalize_model(omp_model)
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if dsh_mode is None and prompt.lstrip().startswith("/goal "):
         dsh_mode = "goal"
@@ -1500,8 +1637,9 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     ws_mode = ws_mode or None
     if ws_mode is not None and ws_mode not in WORKSPACE_MODES:
         raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
-    if codex_model and dsh_model:
-        raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
+    omp_allow_flag = normalize_bool_flag(omp_allow_subagents)
+    if sum(bool(value) for value in (codex_model, dsh_model, omp_model)) > 1:
+        raise ValueError(localize("单次派单不能同时指定 Codex、DSH 和 OMP 模型"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError(localize("无效的 Codex 速度"))
     if resume:
@@ -1524,9 +1662,11 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         if event_followup.legacy_table(db):
             # The current server makes its own decision below, including explicit timers.
             db.execute("DELETE FROM event_upgrade_calls WHERE owner=? AND dispatch=? AND submitted=0", (conversation, job_id))
-        spec = (conversation, prompt, cwd, mode, effort, resume, codex_model, dsh_model, dsh_allow_flag, ws_mode)
+        spec = (conversation, prompt, cwd, mode, effort, resume, codex_model, dsh_model, dsh_allow_flag,
+                omp_model, omp_allow_flag, ws_mode)
         old = db.execute("""SELECT conversation,prompt,cwd,mode,coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),
-                            resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
+                            resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,
+                            requested_omp_model,requested_omp_allow_subagents,requested_workspace_mode,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
                          (job_id,)).fetchone()
         if old:
             frozen = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (job_id,)).fetchone()
@@ -1547,8 +1687,10 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         else:
             snapshot_model_settings(db, conversation)
             stamp = now_ms()
-            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,created,updated,requested_speed)
-                          VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
+            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,
+                            requested_dsh_model,requested_dsh_allow_subagents,requested_omp_model,
+                            requested_omp_allow_subagents,requested_workspace_mode,status,created,updated,requested_speed)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
             if options:
                 db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (job_id, json.dumps(options)))
@@ -1568,12 +1710,12 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
         if not available:
-            raise ValueError(localize("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单"))
+            raise ValueError(localize("未检测到 Codex 或 DSH 或 OMP，请安装并配置其中一个执行器后重试派单"))
+        requested = {"codex": codex_model, "dsh": dsh_model, "omp": omp_model}
         if old and len(available) > 1:
-            if codex_model:
-                require_override(conversation_settings(db, conversation)[0])
-            if dsh_model:
-                require_dsh_override(dsh_conversation_settings(db, conversation)[0])
+            for key, model in requested.items():
+                if model:
+                    require_executor_override(key, executor_conversation_settings(db, conversation, key)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
         effective = effective_executor(route, available, conversation_default_executor(db, conversation))
         if effective and effective == route:
@@ -1581,10 +1723,9 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         elif effective:
             start_selected(db, conversation, effective, job_id)
         else:
-            if codex_model:
-                require_override(conversation_settings(db, conversation)[0])
-            if dsh_model:
-                require_dsh_override(dsh_conversation_settings(db, conversation)[0])
+            for key, model in requested.items():
+                if model:
+                    require_executor_override(key, executor_conversation_settings(db, conversation, key)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
@@ -1654,7 +1795,7 @@ def cancel_pending(conversation, job_id, *, reason=""):
 def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None):
     identity(conversation)
     if executor not in EXECUTORS:
-        raise ValueError(localize("请选择 Codex 或 DSH"))
+        raise ValueError(localize("请选择 Codex 或 DSH 或 OMP"))
     if codex_speed is not None and (not job_id or executor != "codex" or codex_speed not in CODEX_SPEEDS):
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
@@ -1740,9 +1881,13 @@ def save_dsh_model_settings(conversation, *, policy=None, model=None, effort=Non
     _save_model_settings("dsh", identity(conversation), policy, model, effort, allow_subagents=allow_subagents)
 
 
+def save_omp_model_settings(conversation, *, policy=None, model=None, effort=None, allow_subagents=None):
+    _save_model_settings("omp", identity(conversation), policy, model, effort, allow_subagents=allow_subagents)
+
+
 def save_new_chat_models(executor, *, policy=None, model=None, effort=None, allow_subagents=None, speed=None):
     if executor not in EXECUTORS:
-        raise ValueError(localize("请选择 Codex 或 DSH"))
+        raise ValueError(localize("请选择 Codex 或 DSH 或 OMP"))
     _save_model_settings(executor, None, policy, model, effort, allow_subagents=allow_subagents, speed=speed)
 
 
@@ -1755,7 +1900,7 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
     if conversation or chat_workspace_mode is not None or chat_dsh is not None:
         identity(conversation)
     if default_executor is not None and default_executor not in DEFAULT_EXECUTORS:
-        raise ValueError(localize("默认执行器须为 ask、codex 或 dsh"))
+        raise ValueError(localize("默认执行器须为 ask、codex、dsh 或 omp"))
     if any(mode is not None and mode not in WORKSPACE_MODES for mode in (workspace_mode, chat_workspace_mode)):
         raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
@@ -1782,43 +1927,58 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
             db.execute("UPDATE new_chat_model_settings SET speed=? WHERE executor='codex'", (codex_speed,))
 
 
+def _settings_target(executor, conversation):
+    """The table and key a preset write lands in, plus any extra WHERE predicate."""
+    if conversation is None:
+        return "new_chat_model_settings", "executor", executor, ""
+    if executor == "codex":
+        return "conversation_settings", "conversation", conversation, ""
+    if executor == "dsh":
+        return "dsh_settings", "conversation", conversation, ""
+    # Every other executor shares one generic table instead of its own copy.
+    return "executor_settings", "conversation", conversation, " AND executor='omp'"
+
+
 def _save_model_settings(executor, conversation, policy, model, effort, *, allow_subagents=None, speed=None):
     codex = executor == "codex"
+    label = EXECUTOR_LABELS.get(executor, executor)
     with connection(True) as db:
+        table, key, value, extra = _settings_target(executor, conversation)
         if conversation is None:
-            table, key, value = "new_chat_model_settings", "executor", executor
             db.execute("INSERT OR IGNORE INTO new_chat_model_settings(executor) VALUES (?)", (executor,))
         else:
             snapshot_model_settings(db, conversation)
-            table = "conversation_settings" if codex else "dsh_settings"
-            key, value = "conversation", conversation
+            if executor not in ("codex", "dsh"):
+                db.execute("INSERT OR IGNORE INTO executor_settings(conversation,executor) VALUES (?,?)",
+                           (conversation, executor))
+        where = f"{key}=?{extra}"
         if policy is not None:
             if policy not in MODEL_POLICIES:
-                raise ValueError(localize("无效的 Codex 模型策略" if codex else "无效的 DSH 模型策略"))
+                raise ValueError(localize("无效的 {0} 模型策略", label))
             if codex and POLICY_ENV in os.environ:
                 raise ValueError(localize("模型策略由环境配置管理"))
-            db.execute(f"UPDATE {table} SET policy=? WHERE {key}=?", (policy, value))
+            db.execute(f"UPDATE {table} SET policy=? WHERE {where}", (policy, value))
         if model is not None:
             if codex:
-                saved = db.execute(f"SELECT policy FROM {table} WHERE {key}=?", (value,)).fetchone()[0]
+                saved = db.execute(f"SELECT policy FROM {table} WHERE {where}", (value,)).fetchone()[0]
                 require_override(os.environ.get(POLICY_ENV, saved))
-            db.execute(f"UPDATE {table} SET model=? WHERE {key}=?", (normalize_model(model), value))
+            db.execute(f"UPDATE {table} SET model=? WHERE {where}", (normalize_model(model), value))
         if effort is not None:
             valid = effort in EFFORTS if codex else re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", effort)
             if effort and not valid:
                 raise ValueError(localize("无效的推理档位"))
-            db.execute(f"UPDATE {table} SET effort=? WHERE {key}=?", (effort or None, value))
+            db.execute(f"UPDATE {table} SET effort=? WHERE {where}", (effort or None, value))
         if allow_subagents is not None:
             if codex:
-                raise ValueError(localize("仅 DSH 支持子代理开关"))
+                raise ValueError(localize("仅 DSH 和 OMP 支持子代理开关"))
             flag = normalize_bool_flag(allow_subagents)
-            db.execute(f"UPDATE {table} SET allow_subagents=? WHERE {key}=?", (flag, value))
+            db.execute(f"UPDATE {table} SET allow_subagents=? WHERE {where}", (flag, value))
         if speed is not None:
             if not codex:
                 raise ValueError(localize("仅 Codex 支持速度设置"))
             if speed not in CODEX_SPEEDS:
                 raise ValueError(localize("请选择随配置、标准或 Fast"))
-            db.execute(f"UPDATE {table} SET speed=? WHERE {key}=?", (speed, value))
+            db.execute(f"UPDATE {table} SET speed=? WHERE {where}", (speed, value))
 
 
 def overview_conversation():
@@ -1856,6 +2016,12 @@ def context_with_cli(conversation):
         ws_mode = conversation_workspace_mode(db, conversation) if conversation else default_ws_mode
         global_codex = {"policy": "inherit_only", "model": None, "effort": None, "speed": "inherit"}
         global_dsh = {"policy": "inherit_only", "model": None, "effort": None, "allow_subagents": True}
+        global_omp = global_dsh.copy()
+        omp = None
+        if db is not None and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='executor_settings'").fetchone():
+            omp = db.execute("""SELECT policy,model,effort,allow_subagents FROM executor_settings
+                WHERE conversation=? AND executor='omp'""", (conversation,)).fetchone()
         if version >= 14:
             # No settings row yet: preview exactly what the first dispatch will snapshot.
             allow_col = ",allow_subagents" if version >= 15 else ",1"
@@ -1871,6 +2037,8 @@ def context_with_cli(conversation):
                     }
                 elif executor == "dsh":
                     global_dsh = {"policy": preset_policy, "model": model, "effort": effort, "allow_subagents": bool(allow_sub)}
+                elif executor == "omp":
+                    global_omp = {"policy": preset_policy, "model": model, "effort": effort, "allow_subagents": bool(allow_sub)}
             if POLICY_ENV in os.environ:
                 global_codex["policy"] = policy
             if not db.execute("SELECT 1 FROM conversation_settings WHERE conversation=?", (conversation,)).fetchone():
@@ -1879,6 +2047,7 @@ def context_with_cli(conversation):
             if not dsh:
                 dsh_policy, dsh_model = global_dsh["policy"], global_dsh["model"]
                 dsh_effort, dsh_allow_subagents = global_dsh["effort"], global_dsh["allow_subagents"]
+        omp_settings = dict(omp) if omp else global_omp
         if conversation and db is not None:
             # A read-only open must also work before the first write migrates an older database.
             if version == 11:
@@ -1904,9 +2073,13 @@ def context_with_cli(conversation):
                             policy = previous[0]
             dsh_model_field = "requested_dsh_model" if version >= 15 else "NULL"
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
+            omp_columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+            omp_model_field = "requested_omp_model" if "requested_omp_model" in omp_columns else "NULL"
+            omp_sub_field = "requested_omp_allow_subagents" if "requested_omp_allow_subagents" in omp_columns else "NULL"
             workspace_field = "requested_workspace_mode" if version >= 17 else "NULL"
             pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model,
-                 {dsh_sub_field} AS requested_dsh_allow_subagents, {workspace_field} AS requested_workspace_mode,
+                 {dsh_sub_field} AS requested_dsh_allow_subagents,
+                 {omp_model_field} AS requested_omp_model, {omp_sub_field} AS requested_omp_allow_subagents, {workspace_field} AS requested_workspace_mode,
                  id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors, cli = _availability_with_cli()
@@ -1915,12 +2088,14 @@ def context_with_cli(conversation):
     return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "dsh_allow_subagents": bool(dsh_allow_subagents),
+            "omp_model_policy": omp_settings["policy"], "default_omp_model": omp_settings["model"],
+            "next_omp_effort": omp_settings["effort"], "omp_allow_subagents": bool(omp_settings["allow_subagents"]),
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "default_executor": default_exec, "workspace_mode": ws_mode, "default_workspace_mode": default_ws_mode,
             "dsh_options": opts, "dsh_defaults": defaults,
             "global_defaults": {"default_executor": default_exec, "workspace_mode": default_ws_mode,
-                                "codex": global_codex, "dsh": global_dsh},
+                                "codex": global_codex, "dsh": global_dsh, "omp": global_omp},
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
 
 
@@ -1977,6 +2152,11 @@ def fingerprint():
                     paths.update(run_models.transcript_paths(row["conversation"]))
                     if row["executor"] == "dsh":
                         paths.update(run_models.dsh_paths(json.loads(row["trace"]).get("session_id")))
+                    elif row["executor"] == "omp":
+                        omp_trace = json.loads(row["trace"])
+                        for candidate in (omp_trace.get("native_rollout_path"), row["native_rollout_path"]):
+                            if candidate:
+                                paths.add(pathlib.Path(candidate))
         return (st.st_mtime_ns, st.st_size, run_models.signature(database().with_suffix('.sqlite-wal')), interactions, tuple(run_models.signature(path) for path in sorted(paths)))
     except FileNotFoundError:
         return (0, 0)
@@ -2105,10 +2285,10 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         params = (conversation,) if conversation else ()
         version = db.execute("PRAGMA user_version").fetchone()[0]
         columns = "*"
+        has_context_action = version >= 9 and codex_context.has_context_action(db)
         if summary_only:
             columns = ("id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,"
                        "json_remove(trace,'$.events','$.files','$.pending_files') AS trace")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
             if version >= 1:
                 columns += ",codex_speed"
             if version >= 3:
@@ -2117,46 +2297,48 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 columns += ",attempt_id,ended_ms"
             if version >= 9:
                 columns += ",native_session_id,native_turn_id"
-            if version >= 16:
+            if has_context_action:
                 columns += ",context_action"
             if version >= 18:
                 columns += ",workspace_source,workspace_checkout"
             columns += "," + lineage_columns(version)
         # Opening history is read-only. Before the first post-upgrade write,
         # registered turns are already actionable but have no compaction state.
-        if 9 <= version < 16:
+        if version >= 9 and not has_context_action:
             columns += ",NULL AS context_action"
         columns += "," + followup_mode_column(db)
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
                 ORDER BY (status='running') DESC, CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))}
-        dsh_match = "(native_session_id=? OR resume=? OR json_extract(trace,'$.session_id')=?)" if version >= 9 else "(resume=? OR json_extract(trace,'$.session_id')=?)"
-        dsh_match_arg_count = 3 if version >= 9 else 2
+        native_match = "(native_session_id=? OR resume=? OR json_extract(trace,'$.session_id')=?)" if version >= 9 else "(resume=? OR json_extract(trace,'$.session_id')=?)"
+        native_arg_count = 3 if version >= 9 else 2
+        native_filter = "executor IN ('dsh','omp')"
         for did in lookup - rows.keys():
             matches = db.execute(
-                f"SELECT {columns} FROM jobs WHERE {where} AND (id=? OR (executor='dsh' AND {dsh_match}))",
-                (*params, did, *((did,) * dsh_match_arg_count)),
+                f"SELECT {columns} FROM jobs WHERE {where} AND (id=? OR ({native_filter} AND {native_match}))",
+                (*params, did, *((did,) * native_arg_count)),
             ).fetchall()
             for row in matches:
                 rows.setdefault(row["id"], row)
         traces = {did: (json.loads(row["trace"]) if summary_only else job_trace(db, row)) for did, row in rows.items()}
-        dsh_sids = set()
+        native_keys = set()
         for did, row in rows.items():
-            if did in ids or row["executor"] != "dsh":
+            if did in ids or row["executor"] not in NATIVE_SESSION_EXECUTORS:
                 continue
-            sid = continuation_session("dsh", traces[did], row["native_session_id"] if version >= 9 else None, row["resume"])
+            sid = continuation_session(row["executor"], traces[did],
+                                       row["native_session_id"] if version >= 9 else None, row["resume"])
             if sid:
-                dsh_sids.add((row["conversation"], sid))
-        for conv, sid in sorted(dsh_sids):
+                native_keys.add((row["conversation"], row["executor"], sid))
+        for conv, executor, sid in sorted(native_keys):
             siblings = db.execute(
-                f"SELECT {columns} FROM jobs WHERE status!='pending' AND started IS NOT NULL AND conversation=? AND executor='dsh' AND {dsh_match}",
-                (conv, *((sid,) * dsh_match_arg_count)),
+                f"SELECT {columns} FROM jobs WHERE status!='pending' AND started IS NOT NULL AND conversation=? AND executor=? AND {native_match}",
+                (conv, executor, *((sid,) * native_arg_count)),
             ).fetchall()
             for row in siblings:
                 sdid = row["id"]
                 if sdid in rows:
                     continue
                 strace = json.loads(row["trace"]) if summary_only else job_trace(db, row)
-                if continuation_session("dsh", strace, row["native_session_id"] if version >= 9 else None, row["resume"]) == sid:
+                if continuation_session(executor, strace, row["native_session_id"] if version >= 9 else None, row["resume"]) == sid:
                     rows[sdid] = row
                     traces[sdid] = strace
         continuation = {}
@@ -2256,15 +2438,15 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         turn.update(turn_worker_fields(row, trace))
         turn.update(continuation[did])
         turn.update(run_models.labels(row, trace))
-        dsh_sid = continuation[did]["native_session_id"] if row["executor"] == "dsh" else ""
-        if dsh_sid:
-            dsh_groups.setdefault((row["conversation"], dsh_sid), []).append((did, row, turn))
+        native_sid = continuation[did]["native_session_id"] if row["executor"] in NATIVE_SESSION_EXECUTORS else ""
+        if native_sid:
+            dsh_groups.setdefault((row["conversation"], row["executor"], native_sid), []).append((did, row, turn))
             continue
         sessions.append(dict(session_id=did, dispatch_ids=[did], direction="ag_to_" + row["executor"], conversation_id=row["conversation"], executor=row["executor"],
                              cwd=cwd, project=project, project_root=project_root, project_key=project_key,
                              model=turn["model"], effort=turn["effort"], updated_ms=started if status == "running" else updated,
                              updated_fmt=format_time(updated), status=status, turns=[turn], tokens_used=0))
-    for (_, sid), group in dsh_groups.items():
+    for (_, executor, sid), group in dsh_groups.items():
         group.sort(key=lambda item: (item[1]["started"] or 0, item[1]["created"] or 0, item[0]))
         last_did, last_row, last_turn = group[-1]
         status = "running" if any(turn["status"] == "running" for _, _, turn in group) else last_turn["status"]
@@ -2274,8 +2456,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         project_key, project_root, project, _ = repo_identity(cwd)
         model = last_turn["model"] or next((turn["model"] for _, _, turn in reversed(group) if turn.get("model")), "")
         effort = last_turn["effort"] or next((turn["effort"] for _, _, turn in reversed(group) if turn.get("effort")), "")
-        sessions.append(dict(session_id=sid, dispatch_ids=[did for did, _, _ in group], direction="ag_to_dsh",
-                             conversation_id=last_row["conversation"], executor="dsh", cwd=cwd, project=project,
+        sessions.append(dict(session_id=sid, dispatch_ids=[did for did, _, _ in group], direction="ag_to_" + executor,
+                             conversation_id=last_row["conversation"], executor=executor, cwd=cwd, project=project,
                              project_root=project_root, project_key=project_key, model=model, effort=effort,
                              updated_ms=updated_ms, updated_fmt=format_time(max_updated), status=status,
                              turns=[turn for _, _, turn in group], tokens_used=0))

@@ -12,7 +12,14 @@ else:
 ACTION_TTL_MS = 240_000
 
 
+def has_context_action(db):
+    # Two releases used schema version 16 for different columns.
+    return any(column[1] == "context_action" for column in db.execute("PRAGMA table_info(jobs)"))
+
+
 def active_compaction(db, now, sid=None):
+    if not has_context_action(db):
+        return False
     query = """SELECT 1 FROM jobs WHERE executor='codex' AND context_action IS NOT NULL
         AND json_extract(context_action,'$.state')='running'
         AND json_extract(context_action,'$.updated_ms')>?"""

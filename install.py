@@ -16,7 +16,7 @@ import time
 from plugin.monitor_language import active_language, localize, use_language
 from plugin import dsh_groups, updates
 from plugin.dispatch_log import retry_sharing, worker_alive
-from plugin.codex_paths import codex_home, dsh_home, monitor_env, monitor_connection
+from plugin.codex_paths import codex_home, dsh_home, omp_home, monitor_env, monitor_connection
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -93,13 +93,18 @@ def doctor(args):
     previous = updates.installed_version(args.target_dir)
     package = updates.installed_version(ROOT / 'plugin')
     return {'installed_version': previous, 'package_version': package,
-            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(),
+            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'omp':report['omp']['path'], 'omp_version':report['omp'].get('version'), 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(),
             'standalone_skill_conflict':conflict, 'warning':localize('将保留独立的 codex-worker 技能。Monitor 使用内置的 monitor-dispatch 技能。') if conflict else None}
+
+
+# Every executor's own data directory, so no install target can land inside one.
+EXECUTOR_HOMES = (codex_home, dsh_home, omp_home)
 
 
 def check_target(target):
     target = target.expanduser().resolve()
-    data_homes = (codex_home(), dsh_home(), (Path.home()/'.codex').resolve(), (Path.home()/'.dsh').resolve())
+    data_homes = (*[home() for home in EXECUTOR_HOMES],
+                  *[(Path.home()/name).resolve() for name in ('.codex', '.dsh', '.omp')])
     if (
         target == target.parent or target == Path.home().resolve()
         or target == ROOT or target in ROOT.parents or ROOT in target.parents
@@ -131,9 +136,9 @@ def require_owned_plugin(target):
 def configured_homes(target, config):
     entry = config.get('mcpServers', {}).get(monitor_connection(config), {})
     service_env = monitor_env(entry, target)
-    homes = {(Path.home() / name).resolve() for name in ('.codex', '.dsh')}
+    homes = {(Path.home() / name).resolve() for name in ('.codex', '.dsh', '.omp')}
     for env in (service_env, os.environ):
-        for data_home in (codex_home, dsh_home):
+        for data_home in EXECUTOR_HOMES:
             path = data_home(env, cwd=target, resolve=False)
             homes.update((path, path.resolve()))
     if any(target.is_relative_to(home) for home in homes):
@@ -508,11 +513,11 @@ def verify(args):
         listed = {tool['name']: tool for tool in tools['tools']}
         names = set(listed)
         panel_tools = {'export_monitor_logs', 'list_dsh_workspaces', 'control_dsh_goal', 'save_new_chat_models', 'save_global_defaults', 'save_workspace_mode',
-                       'save_dsh_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort',
+                       'save_dsh_model_settings', 'save_omp_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort',
                        'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'steer_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
-                    'list_dsh_models', 'list_codex_models', 'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
+                    'list_dsh_models', 'list_omp_models', 'list_codex_models', 'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:
             raise RuntimeError(localize('MCP 工具名称超出 Antigravity 的长度限制：') + ", ".join(sorted(invalid)))
@@ -537,7 +542,7 @@ def verify(args):
             executors = executor_report(target, entry, target / 'executables.py', command)
             if not any(item['available'] for item in executors.values()):
                 reasons = ', '.join(f"{name}: {info['reason']}" for name, info in executors.items())
-                raise RuntimeError(localize("MCP 面板正常，两个执行器均未通过启动检测。{0}", reasons))
+                raise RuntimeError(localize("MCP 面板正常，所有执行器均未通过启动检测。{0}", reasons))
             facts['executors'] = executors
         return facts
     finally:

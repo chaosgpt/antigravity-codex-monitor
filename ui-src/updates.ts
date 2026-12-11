@@ -13,6 +13,8 @@ export type UpdateState = {
   cli?: CliStatus;
   latest_release_version?: string;
   available_version?: string;
+  release_url?: string;
+  custom_fork?: boolean;
   release_highlights?: string[];
   localized_highlights?: Partial<Record<typeof language, string[]>>;
   reload_required?: boolean;
@@ -33,6 +35,7 @@ export function wireUpdates(call: Call) {
   const button = document.getElementById('release-action') as HTMLButtonElement;
   const dialog = document.getElementById('release-dialog') as HTMLDialogElement;
   const notes = document.getElementById('release-notes')!;
+  const forkNotice = document.getElementById('release-fork-notice')!;
   const badge = document.getElementById('cli-badge') as HTMLButtonElement | null;
   const cliInstall = document.getElementById('cli-install') as HTMLButtonElement | null;
   const cliAuto = document.getElementById('cli-auto') as HTMLInputElement | null;
@@ -134,7 +137,7 @@ export function wireUpdates(call: Call) {
       document.getElementById('release-section')!.hidden = !version;
       document.getElementById('release-label')!.textContent = version ? tr("Monitor 有新版本")
         : cli?.has_update ? tr("Codex CLI 有新版") : tr("检查更新");
-      document.getElementById('release-later')!.textContent = version || (cli && cliOffer()) ? tr("稍后再更新") : tr("关闭");
+      document.getElementById('release-later')!.textContent = (version && !state.custom_fork) || (cli && cliOffer()) ? tr("稍后再更新") : tr("关闭");
       if (cli) drawCli(cli);
     }
     document.getElementById('release-current')!.textContent = version ? tr("当前 v") + state.installed_version
@@ -142,7 +145,7 @@ export function wireUpdates(call: Call) {
     document.getElementById('release-title')!.textContent = version ? 'v' + version
       : cli?.has_update ? 'v' + cli.latest : 'Codex CLI';
     const link = document.getElementById('release-link') as HTMLAnchorElement;
-    if (version) link.href = 'https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v' + encodeURIComponent(version);
+    if (version) link.href = state.release_url || 'https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v' + encodeURIComponent(version);
     const highlights = version ? (state.localized_highlights?.[language] ?? state.release_highlights ?? []) : [];
     notes.replaceChildren(...highlights.map(text => {
       const item = document.createElement('li');
@@ -154,7 +157,10 @@ export function wireUpdates(call: Call) {
     const major = document.getElementById('release-major')!;
     major.textContent = version && state.major_update ? tr(state.major_update.message_key || state.major_update.message) : '';
     major.hidden = !major.textContent;
-    installButton.hidden = !version;
+    forkNotice.hidden = !version || !state.custom_fork;
+    forkNotice.textContent = forkNotice.hidden ? ''
+      : tr("这是自定义 OMP 分支。为保留本地改动，已禁用直接下载和安装官方发布包。请将分支变基到上游后从源码重新安装。");
+    installButton.hidden = !version || !!state.custom_fork;
     if (version) installButton.textContent = tr("更新到 v") + version;
     if (!dialog.open) dialog.showModal();
   }
@@ -190,7 +196,7 @@ export function wireUpdates(call: Call) {
   function draw(): void {
     drawBadge();
     for (const control of checkButtons) control.disabled = checking || installing || cliBusy || !!waiting;
-    installButton.disabled = cliBusy;
+    installButton.disabled = cliBusy || !!state.custom_fork;
     if (channel === 'cli' && state.cli && dialog.open) drawCli(state.cli);
     const notice = state.upgrade_notice;
     migration.hidden = !notice;
@@ -199,11 +205,13 @@ export function wireUpdates(call: Call) {
       migrationBody.textContent = tr(notice.message_key || notice.message);
     }
     const available = state.available_version;
-    bar.hidden = !actionError && !state.reload_required && !waiting && !installing;
+    const forkOffer = state.custom_fork && available && !state.check_error;
+    bar.hidden = !actionError && !state.reload_required && !waiting && !installing && !forkOffer;
     const reload = tr("已安装 v{0}。此面板仍连接升级前的服务。", state.installed_version);
     message.textContent = installing ? tr("正在下载、安装并验证新版…")
       : waiting ? tr("任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。", waiting)
-      : state.reload_required ? reload : actionError;
+      : state.reload_required ? reload : actionError
+      || (forkOffer ? tr("官方 v{0} 已发布 · 自定义 OMP 分支仅提醒", available) : '');
     button.hidden = installing || !!state.reload_required || (!waiting && !available);
     button.disabled = installing;
     button.textContent = waiting ? tr("取消等待") : tr("查看更新");
@@ -310,7 +318,7 @@ export function wireUpdates(call: Call) {
   }
 
   async function apply(version: string): Promise<void> {
-    if (installing) return;
+    if (installing || state.custom_fork) return;
     revision++;
     const intent = waitId;
     installing = true;
@@ -354,7 +362,7 @@ export function wireUpdates(call: Call) {
   if (cliAuto) cliAuto.onchange = () => void manageCli(cliAuto.checked ? 'enable' : 'disable');
   dialog.oncancel = event => { event.preventDefault(); deferOffer(); };
   installButton.onclick = () => {
-    if (!dialog.open || channel !== 'monitor' || !state.available_version || cliBusy || state.check_error) return;
+    if (!dialog.open || channel !== 'monitor' || !state.available_version || cliBusy || state.check_error || state.custom_fork) return;
     dialog.close();
     void apply(state.available_version);
   };

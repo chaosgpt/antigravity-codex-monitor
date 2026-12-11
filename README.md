@@ -18,7 +18,7 @@
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
 > **别再盲猜后台 CLI 在干嘛了。**<br>
-> 在 **Google Antigravity** 右侧栏里，把编码、重构、跑测试的活直接派给本机 **Codex CLI** 或 **DeepSeek Harness（DSH）**，像看直播一样盯着它敲命令、改红绿 Diff、跑进度条和算 Token；方向偏了随时**插队纠偏**，有疑问直接在卡片里拍板回复。
+> 在 **Google Antigravity** 右侧栏里，把编码、重构、跑测试的活直接派给本机 **Codex CLI**、**DeepSeek Harness（DSH）** 或 **OMP**，像看直播一样盯着它敲命令、改红绿 Diff、跑进度条和算 Token；方向偏了随时**插队纠偏**，有疑问直接在卡片里拍板回复。
 
 任务运行时，面板约每 0.8 秒从本机刷新状态。长时间空闲时，间隔逐步延长至 4.8 秒。收起面板会暂停查询，重新展开会立即刷新。**面板刷新不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
 
@@ -32,7 +32,7 @@
 
 先看 **Codex** 暖纸浅色下的橙金进度条、实时红绿 Diff 与单测执行，再看切到 **DSH** 深色主题后蓝色进度条如何在命令刷屏时稳稳吸顶，跑完拉满提亮后放出总结。
 
-![Codex 与 DSH 双执行器实时进度、吸顶跟随与完成总结动态演示](assets/demo.gif?v=2.6.0)
+![Codex 与 DSH 执行器实时进度、吸顶跟随与完成总结动态演示](assets/demo.gif?v=2.6.0)
 
 ### ☀️ Codex · 暖纸浅色模式
 顶栏一键切换下一单执行器、**Codex 模型 / Fast 速度**与**中英界面语言**，下方实时展开带语法高亮的文件 Diff 与单测结果。
@@ -64,22 +64,22 @@
 
 ### 2. 面板与主对话双向操控（v2.6 全面增强）
 
-- **Codex & DSH 双执行器，按对话记忆、随时换挡**<br>
-  只有一个执行器可用时，新对话首单直接启动。两个都可用时，默认在首单询问一次，也可以预选 Codex 或 DSH。预选后仍可在首单前告诉主对话“这次派给 DSH”或“这次派给 Codex”。切换只影响当前对话，后续新任务沿用该选择，直到再次切换。写任务默认以完全访问运行（可改为工作区内沙盒），只读审阅保持只读。
+- **Codex、DSH 与 OMP，按对话记忆执行器**<br>
+  只有一个执行器可用时，新对话首单直接启动。有多个执行器可用时，默认在首单询问一次，也可以预选执行器。设有默认执行器时，可在首单前告诉主对话切换到 Codex、DSH 或 OMP。切换只影响当前对话，后续新任务沿用该选择，直到再次切换。写任务默认以完全访问运行（可改为工作区内沙盒），OMP 只读派单禁用写入工具和子代理，执行只读白名单以外的 Shell 命令前会在面板请求审批。
 - **新对话默认配置**<br>
-  点击宽面板顶栏的滑杆按钮，或在窄侧栏打开 **⋯ → 新对话默认配置**。可预设执行器、Git 工作区、Codex 速度、两种执行器的模型与思考强度，以及 DSH 子代理开关。首单或首次编辑时会为该对话保存一份设置，之后修改默认配置会保留已有对话的选择。
+  点击宽面板顶栏的滑杆按钮，或在窄侧栏打开 **⋯ → 新对话默认配置**。可预设执行器、Git 工作区、Codex 速度、各执行器的模型与思考强度，以及 DSH 和 OMP 的子代理开关。首单或首次编辑时会为该对话保存一份设置，之后修改默认配置会保留已有对话的选择。
 - **当前对话的工作区**<br>
   点击主面板上的文件夹按钮，或在窄侧栏打开 **⋯ → 当前工作区**，选择「智能决定」「始终原地」或「始终 Worktree」。选择后立即保存，仅影响本对话新派的 Git 任务。运行中和续跑的任务沿用原目录。
 - **运行中「插队发送」（Mid-turn Steer）、卡片答题与多轮追问**<br>
   - **中途纠偏不用重跑**：任务执行期间既能在面板点「插队发送」，也能直接在主对话让 Antigravity 调用 `steer_monitor_dispatch` 注入补充指令；若任务恰好跑完，会自动继承原设置无缝续跑。
   - **卡片内直接拍板**：执行器提问时点顶部提醒直达题卡，点选或手填答案后实时显示「已送达」，重开面板随时回看（执行中也可提前写好草稿）。
   - **同会话多轮追问与失败换模重试**：任务结束后点「回复并继续」（或由主对话调用 `continue_monitor_dispatch`）即可在原会话与原目录连续追问多轮；子单超时或报错后还能自动回溯原生会话，并在重试时直接切换模型或子代理开关。
-- **双模式选模、Codex Fast 与 DSH 子代理控制**<br>
-  默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」或「**DSH 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话指定模型与思考档位，也支持按单传入 `codex_model` 或跨供应商 `dsh_model`（`provider/model`）。切换顶栏的 **Fast** 开关可调整当前对话的速度。手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
+- **双模式选模、Codex Fast 与 DSH / OMP 子代理控制**<br>
+  默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」、「**DSH 模型**」或「**OMP 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话（或未绑定面板下的新对话默认值）指定模型与思考档位，也支持按单传入 `codex_model`、跨供应商 `dsh_model`（`provider/model`）或 OMP 的 `omp_model`（`provider/model`）。Codex 顶栏配有独立 **Fast 速度开关**；手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖），OMP 弹层同样有子代理开关（按单可用 `omp_allow_subagents` 覆盖）。
 - **事件驱动的原对话自动跟进**<br>
   在 Antigravity 标准插件目录安装或升级时，默认启用内置 **Followup Sidecar**：任务完成、失败、中止或等待回答时，等原聊天空闲后自动回传回执；切去别的聊天或关掉面板都不影响投递，等待期间**零模型轮询、无 20 次上限**（详见 [Sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)）。若当前环境暂不支持 Sidecar，会自动降级为宿主 `schedule` 定时跟进（每单最多检查 20 次）。
 - **开箱即用的主动派单分工规则**<br>
-  启用插件后，新对话自动加载内置协作规则：Antigravity 默认担任架构师、验收官与总结撰写者，遇到功能实现、重构、写脚本、补单测、批处理、绘图与方案评审会**默认主动派单**给 Codex 或 DSH，无需每次提醒；1–3 行微小改动直接完成，你说「你直接改」「先讲方案」或「暂停」时严格遵从。
+  启用插件后，新对话自动加载内置协作规则：Antigravity 默认担任架构师、验收官与总结撰写者，遇到功能实现、重构、写脚本、补单测、批处理、绘图与方案评审会**默认主动派单**给 Codex、DSH 或 OMP，无需每次提醒；1–3 行微小改动直接完成，你说「你直接改」「先讲方案」或「暂停」时严格遵从。
 
 ### 3. 并发隔离与免维护更新
 
@@ -90,8 +90,8 @@
   - 在任务标题和历史列表查看 **原地 / Worktree** 标签，展开工作目录即可核对路径。续跑沿用原任务的目录。
   - 在原仓库扩大 Git **稀疏检出**范围后，在同一对话中向新增目录派单即可。工作副本会补齐新纳入的文件，保留此前的修改、暂存和删除。
   - **普通文件夹分模块并行**：未用 Git 的目录可按不同子目录/文件分派多单同时写入（如 A 改 `frontend/`、B 改 `backend/`）；未选项目时双执行器共用同一临时目录。
-- **随时叫停、安全清理与面板内一键更新**<br>
-  既可在任务行末 `⋮ → 立即终止本单` 叫停，也可直接在主对话让 AI 中止运行中或待派任务；已结束派单可在 `⋮` 菜单预览影响范围后一键永久清理。面板打开自动检查 GitHub 最新正式版（常开每 6 小时复查），只有你主动点击「**更新到 v…**」才会在当前任务跑完后下载安装。
+- **随时叫停、安全清理与官方版本提醒**<br>
+  既可在任务行末 `⋮ → 立即终止本单` 叫停，也可直接在主对话让 AI 中止运行中或待派任务；已结束派单可在 `⋮` 菜单预览影响范围后一键永久清理。面板打开自动检查 GitHub 最新正式版（常开每 6 小时复查），可查看发布说明。OMP 分支请从变基后的源码升级。
 
 ### 4. 会话复盘和 DSH 长期目标（v2.8.4）
 
@@ -129,7 +129,7 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 ### 装之前确认 3 件事
 1. **Google Antigravity 2.x** 桌面端
 2. **Python 3.10+**（前端已预编译为单文件 `app.html`，**不需要装 Node.js**）
-3. 准备一个可用的执行器。使用 **Codex** 时，可选已登录的桌面端（Windows 微软商店版或 macOS 版）或独立版 Codex CLI。使用 **DeepSeek Harness** 时，配置好 `dsh headless` 即可。
+3. 准备一个可用的执行器。使用 **Codex** 时，可选已登录的桌面端（Windows 微软商店版或 macOS 版）或独立版 Codex CLI。使用 **DeepSeek Harness** 时，配置好 `dsh headless`。使用 **OMP** 时，确认本机可以运行 `omp`。
 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
@@ -182,7 +182,7 @@ cd antigravity-codex-monitor
 # 1. 安装 Python 依赖
 python -m pip install -r requirements.txt
 
-# 2. 体检 Python 与本机执行器（Codex / DSH）
+# 2. 体检 Python 与本机执行器（Codex / DSH / OMP）
 python install.py doctor
 
 # 3. 安装插件到 ~/.gemini/config/plugins/antigravity-codex-monitor
@@ -219,28 +219,27 @@ python install.py verify
 
 弹窗会分别显示 Monitor 和终端默认的版本。Windows 用户 PATH 中，如果旧的桌面端 CLI 排在独立版前面，可点击「更新并同步终端」将独立版移到前面。独立版已是最新版时，按钮显示「同步终端」。自动更新保留 PATH 顺序。更新后请新开终端运行 `codex --version`。若仍显示旧版，用 `where.exe codex`（macOS 或 Linux 用 `type -a codex`）检查命令优先级。
 
-### 已在 `v2.1.1+`：面板内一键更新
-- **自动与手动检查**：打开面板自动查一次最新正式版（常开每 6 小时复查；宽屏点顶栏「**检查更新**」，窄栏点 **`⋯` → 检查更新** 可随时手查），弹窗展示至多 4 条更新要点与 Release 链接。
-- **安全就地替换**：只有点击「**更新到 v…**」才会下载安装，有任务运行时会自动排队等待（可随时取消等待）；装完按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp)，已打开的对话无需重建即可直接派单。
+### 官方版本提醒
 
-### 从 `v1.x` 或 `v2.0.0–v2.1.0` 首次升级（最后一次手动升）
-- **平滑继承全部数据**：2.x 新增可选的 DSH 支持，**只用 Codex 的工作流完全不受影响**；历史记录、对话执行器记忆、Python 环境、MCP 环境变量与工作区命名全部自动保留。
-- **懒人升级（发给 Antigravity）**：
-  > 请帮我把 `antigravity-codex-monitor` 更新到最新版本（下载最新 Release 或在本地仓库 `git pull`），在目录里依次执行 `python -m pip install -r requirements.txt`、`python install.py install --force` 和 `python install.py verify`，完成后告诉我结果。
-- **手动升级（3 条命令）**：下载解压 [最新 Release](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)（或在原仓库 `git pull`）后运行：
-  ```bash
-  python -m pip install -r requirements.txt
-  python install.py install --force
-  python install.py verify
-  ```
-  验收通过后按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp) 即可，后续新版本都能在面板内直接点按升级。
+- **自动与手动检查**：打开面板自动查一次最新正式版（常开每 6 小时复查；宽屏点顶栏「**检查更新**」，窄栏点 **`⋯` → 检查更新** 可随时手查），弹窗展示至多 4 条更新要点与 Release 链接。
+- **自定义 OMP 分支**：为保留本地改动，面板禁用官方安装包下载和安装。
+
+### 从源码升级 OMP 分支
+
+将 OMP 提交变基到目标官方版本，再在本分支的源码目录运行以下命令。完成后重启 Monitor MCP。
+
+```bash
+python -m pip install -r requirements.txt
+python install.py install --force
+python install.py verify
+```
 
 ---
 
 ## 进阶玩法与常用配置
 
 ### 可选：深度自定义全局派单规则
-插件自带规则已默认引导 Antigravity 将实现、重构、脚本、单测、可视化与评审主动派给 Codex / DSH。想按个人习惯细化分工边界（例如结合远程 GPU 服务器 SSH 工作流），可将 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/` 自行调整。
+插件自带规则已默认引导 Antigravity 将实现、重构、脚本、单测、可视化与评审主动派给 Codex / DSH / OMP。想按个人习惯细化分工边界（例如结合远程 GPU 服务器 SSH 工作流），可将 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/` 自行调整。
 
 <details>
 <summary><strong>🛠️ 环境变量、便携版 CLI 路径与手动中止/归档命令（点击展开）</strong></summary>
@@ -251,6 +250,7 @@ python install.py verify
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | 指定便携版 Codex CLI 的绝对路径 | 自动扫描 PATH 与常见安装目录 |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | 指定便携版 DSH CLI 的绝对路径 | 自动扫描 PATH 与常见安装目录 |
+| `ANTIGRAVITY_MONITOR_OMP_PATH` | 指定便携版 OMP CLI 的绝对路径 | 自动扫描 PATH 与常见安装目录 |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | 覆盖面板 Codex 选模策略：`inherit_only` 或 `allow_override` | 默认跟随配置，面板可切换 |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | 仅为监控派单固定某个 Codex 模型 | 跟随本机 Codex CLI 默认配置 |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | 允许复用 DSH Desktop 已保存的登录凭据 | 默认关闭，按需开启 |
@@ -273,7 +273,7 @@ python install.py uninstall
 
 ## 背后是怎么跑的？
 
-![Antigravity 主对话通过本机 Monitor MCP 派单、插队与续跑 Codex 或 DSH，经事件 Sidecar 免轮询回传回执，任务运行时右侧面板约每 0.8 秒同步进度。](assets/architecture-light.svg)
+![Antigravity 主对话通过本机 Monitor MCP 派单、插队与续跑本机执行器，经事件 Sidecar 免轮询回传回执，任务运行时右侧面板约每 0.8 秒同步进度。](assets/architecture-light.svg)
 
 - **监控数据仅留本机**：派单历史、执行器偏好、命令输出与 Token 统计全部保存在本机；启用可选本地网页预览时仅绑定 `127.0.0.1`。执行器按你本机配置直接与对应模型服务通信。
 
@@ -299,7 +299,7 @@ antigravity-codex-monitor/
 │   ├── dispatch_workspace.py        # Git 隔离工作树、子模块继承与临时目录管理
 │   ├── dispatch_status.py           # 单笔派单进度摘要与长回复分段读取
 │   ├── dispatch_log.py              # 派单状态维护、中止与旧记录归档
-│   ├── model_catalog.py             # 本机 Codex / DSH 跨供应商模型目录拉取与缓存
+│   ├── model_catalog.py             # 本机 Codex / DSH / OMP 模型目录拉取与缓存
 │   ├── executables.py               # Windows / macOS / Linux 执行器自动探测
 │   ├── conversation_delete.py       # 两步确认永久清理派单会话与历史
 │   ├── updates.py                   # 面板内版本检查与安全就地升级

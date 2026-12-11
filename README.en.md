@@ -18,7 +18,7 @@
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
 > **Stop guessing what your background CLI agent is doing.**<br>
-> Dispatch coding, refactoring, and test runs straight from **Google Antigravity** to your local **Codex CLI** or **DeepSeek Harness (DSH)**—watch live commands, syntax-highlighted diffs, adaptive progress bars, and token usage in the side pane, **steer tasks mid-turn**, and answer agent questions right inside the card.
+> Dispatch coding, refactoring, and test runs straight from **Google Antigravity** to your local **Codex CLI**, **DeepSeek Harness (DSH)** or **OMP**—watch live commands, syntax-highlighted diffs, adaptive progress bars, and token usage in the side pane, **steer tasks mid-turn**, and answer agent questions right inside the card.
 
 During a task, the panel reads local state about every 0.8 seconds. When idle, it gradually backs off to 4.8 seconds. Hiding the panel pauses polling, and reopening it requests fresh state immediately. These reads use **no extra model tokens**. Built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity client updates never break your setup.
 
@@ -64,22 +64,22 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 
 ### 2. Two-Way Control & Fine-Grained Model Routing (Expanded in v2.6)
 
-- **Codex & DSH in One Panel**<br>
-  If only one executor is available, the first task starts immediately. With both installed, choose once per chat or set a default. With a fixed default, you can ask the main chat to switch to Codex or DSH before the first task. New tasks in that chat keep using your choice until you switch again. Write tasks use full access by default, with optional workspace-only sandboxing. Reviews keep read-only access.
+- **Codex, DSH and OMP in One Panel**<br>
+  If only one executor is available, the first task starts immediately. With several available, choose on the first dispatch or set a default. With a fixed default, you can ask the main chat to switch executors before the first task. New tasks in that chat keep using your choice until you switch again. Write tasks use full access by default, with optional workspace-only sandboxing. OMP read-only dispatches disable write tools and subagents, and ask for approval before running shell commands outside the read-only allowlist.
 - **New chat defaults**<br>
-  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
+  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the executor, Git workspace, Codex speed, models, reasoning effort and DSH and OMP subagent permissions. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
 - **Workspace for this chat**<br>
   Select the folder button on the main panel or **⋯ → Workspace** in a narrow pane. Choosing Auto, In-place or Worktree immediately saves the mode for new Git tasks in this chat. Running and resumed tasks keep their original directory.
 - **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
-  - **Course-correct without restarting**: Inject guidance into a running Codex or DSH task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
+  - **Course-correct without restarting**: Inject guidance into a running Codex, DSH or OMP task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
   - **Answer questions inline**: Jump from the top banner straight to open executor questions, pick options or type free-text answers (or pre-draft while the task runs), and track delivery confirmation persistently.
   - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
-- **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
-  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Use **Fast** to set the speed for this chat. After a manual change, the reset arrow beside the switch restores the Codex speed setting. DSH supports **Allow subagent calls** (`dsh_allow_subagents`) per chat or dispatch.
+- **Two-Mode Model Control, Codex Fast & DSH / OMP Subagent Toggle**<br>
+  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model**, **DSH model** or **OMP model** in the toolbar to **Customize** to pick conversation defaults (or unbound new-chat defaults) from your live local catalog, or pass per-dispatch `codex_model`, cross-provider `dsh_model` (`provider/model`) or an OMP `omp_model` (`provider/model`). Use **Fast** to set the speed for this chat; after a manual change, the reset arrow beside the switch restores the Codex speed setting. DSH supports **Allow subagent calls** (`dsh_allow_subagents`) per chat or dispatch, and OMP supports the matching `omp_allow_subagents` toggle.
 - **Event-Driven Automatic Follow-Up**<br>
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 - **Built-In Proactive Delegation Rules**<br>
-  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex or DSH—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
+  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex, DSH or OMP—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
 
 ### 3. Safe Concurrency & Effortless Maintenance
 
@@ -89,9 +89,9 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Fixed choices take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
   - Look for **In-place / Worktree** in the task header and history. Expand the workspace details to check the path. Continuing an existing task keeps its directory.
   - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
-  - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
-- **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
-  Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
+  - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across all executors.
+- **Instant Stop, Safe Cleanup & Release Notifications**<br>
+  Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open). The OMP fork shows release notes and upgrades from rebased source.
 
 ### 4. Session review and DSH goals (v2.8.4)
 
@@ -129,7 +129,7 @@ Panel choices and explicit user instructions take priority. One-off model reques
 ### Prerequisites
 1. **Google Antigravity 2.x** desktop app
 2. **Python 3.10+** (the UI is precompiled into a single `app.html`—**no Node.js required**)
-3. Choose a local executor. For **Codex**, sign in to Codex Desktop (Microsoft Store on Windows or the macOS app) or the standalone Codex CLI. For **DeepSeek Harness**, configure `dsh headless`.
+3. Choose a local executor. For **Codex**, sign in to Codex Desktop (Microsoft Store on Windows or the macOS app) or the standalone Codex CLI. For **DeepSeek Harness**, configure `dsh headless`. For **OMP**, make sure `omp` runs locally.
 
 > 💡 **Panel Language & Codex Desktop FAQ**:
 > - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
@@ -212,28 +212,27 @@ Updating Monitor leaves the CLI unchanged by default. For an official standalone
 
 The dialog shows the Monitor and terminal versions separately. If an older Desktop CLI precedes the standalone CLI in your Windows user PATH, choose **Update and sync terminal** to move the standalone entry ahead of it. If the standalone CLI is already current, choose **Sync terminal**. Automatic updates preserve PATH order. Open a new terminal and run `codex --version`. If the old version still appears, check command precedence with `where.exe codex` on Windows or `type -a codex` on macOS and Linux.
 
-### Already on `v2.1.1+`: One-Click In-Panel Update
-- **Auto & manual check**: The panel checks GitHub's latest stable release on open (and every 6 hours while open), or whenever you click **Check for updates** in the wide toolbar (**`⋯` → Check for updates** in narrow panes), displaying up to four release highlights and a link to the GitHub Release.
-- **Safe in-place install**: Nothing downloads until you click **Update to v…** (press **Later** or `Esc` to dismiss). If a task is running, the updater waits safely first; once installed, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) and continue dispatching right in your existing chat.
+### Official release notifications
 
-### First Upgrade from `v1.x` or `v2.0.0–v2.1.0`
-- **Zero data loss**: Version 2 adds optional DSH support while **keeping Codex-only workflows completely unchanged**. Your history, per-chat executor choices, Python environment, MCP env settings, and workspace naming rules all carry over automatically.
-- **One-Prompt Agent Upgrade (paste into Antigravity)**:
-  > Please update `antigravity-codex-monitor` to the latest release (download the latest Release ZIP or run `git pull` in my local clone), run `python3 -m pip install -r requirements.txt`, `python3 install.py install --lang en --force`, and `python3 install.py verify --lang en`, and report the result.
-- **Manual CLI Upgrade**: Extract the [latest Release](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) (or `git pull`) and run:
-  ```bash
-  python3 -m pip install -r requirements.txt
-  python3 install.py install --lang en --force
-  python3 install.py verify --lang en
-  ```
-  Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity). Future updates happen right inside the panel.
+- **Auto & manual check**: The panel checks GitHub's latest stable release on open (and every 6 hours while open), or whenever you click **Check for updates** in the wide toolbar (**`⋯` → Check for updates** in narrow panes), displaying up to four release highlights and a link to the GitHub Release.
+- **Custom OMP fork**: The panel disables official package installation to preserve local changes.
+
+### Upgrading the OMP fork from source
+
+Rebase the OMP commit onto the desired upstream release, then run these commands from the rebased checkout. Restart Monitor MCP after verification.
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 install.py install --lang en --force
+python3 install.py verify --lang en
+```
 
 ---
 
 ## Advanced Configuration & Troubleshooting
 
 ### Optional: Customizing Global Delegation Rules
-The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex or DSH. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
+The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex, DSH or OMP. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
 
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
@@ -244,6 +243,7 @@ Add any of these under `env` in the MCP entry launching `server.py` inside `~/.g
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | Absolute path to a portable Codex CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | Absolute path to a portable DSH CLI binary | Auto-detected |
+| `ANTIGRAVITY_MONITOR_OMP_PATH` | Absolute path to a portable OMP CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override panel Codex policy (`inherit_only` or `allow_override`) | Follow configuration (editable in panel) |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a specific Codex model for Monitor dispatches | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
@@ -292,7 +292,7 @@ antigravity-codex-monitor/
 │   ├── dispatch_workspace.py        # Isolated Git worktrees, submodule carryover & scratch dirs
 │   ├── dispatch_status.py           # Per-dispatch status summary & paged final-reply reader
 │   ├── dispatch_log.py              # Dispatch log maintenance, cancellation & archiving
-│   ├── model_catalog.py             # Live local Codex & multi-provider DSH model catalogs
+│   ├── model_catalog.py             # Live local Codex, multi-provider DSH & OMP model catalogs
 │   ├── executables.py               # Windows / macOS / Linux binary auto-detection
 │   ├── conversation_delete.py       # Two-step scope preview & permanent session deletion
 │   ├── updates.py                   # Opt-in release check & safe in-place updater

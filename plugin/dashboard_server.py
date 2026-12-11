@@ -1700,7 +1700,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         if db is not None and version < 9:
             return compute_fingerprint(session_id, dispatch_id)
-        compact = "json_extract(context_action,'$.state')" if version >= 16 else "NULL"
+        compact = "json_extract(context_action,'$.state')" if db is not None and codex_context.has_context_action(db) else "NULL"
         rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
             native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
             {routing.followup_mode_column(db)},{compact} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
@@ -1724,6 +1724,9 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
                 registered.add(row[8])
         elif row[1] == "dsh" and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
             paths.update(run_models.dsh_paths(row[8]))
+        elif row[1] == "omp" and row[7] and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
+            # omp writes one transcript per native session; watch it while the turn runs.
+            paths.add(pathlib.Path(row[7]))
     missing = sessions - registered
     threads = []
     if missing:
