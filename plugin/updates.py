@@ -1,4 +1,4 @@
-"""Discover and install stable Monitor releases from the project's public GitHub repository."""
+"""Discover stable Monitor releases and report local update status."""
 from contextlib import closing, contextmanager
 import hashlib
 import http.client
@@ -10,8 +10,6 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 from urllib import request
@@ -20,10 +18,10 @@ from urllib.parse import urlsplit
 import zipfile
 
 if __package__:
-    from .monitor_language import active_language, localize
+    from .monitor_language import localize
     from . import codex_context, dispatch_log
 else:
-    from monitor_language import active_language, localize
+    from monitor_language import localize
     import codex_context
     import dispatch_log
 
@@ -39,6 +37,8 @@ LATEST_METADATA = f"https://github.com/{REPO}/releases/latest/download/monitor-u
 NOTICE_FILE = "major-upgrade.json"
 MAX_ZIP = 32 * 1024 * 1024
 MAX_UNPACKED = 128 * 1024 * 1024
+FORK_INSTALL_DISABLED = ("这是自定义 OMP 分支。为保留本地改动，已禁用直接下载和安装官方发布包。"
+                         "请将分支变基到上游后从源码重新安装。")
 MAJOR_MESSAGE = "2.x 新增 DeepSeek Harness（DSH）。你可以继续只用 Codex，也可以安装 DSH 后在每个对话中选择执行器。"
 
 
@@ -240,8 +240,7 @@ def extract_package(archive, dest, version):
 def running_dispatches(db, log):
     if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
         # A manual compaction owns its CLI after the dispatch has finished.
-        if db.execute("PRAGMA user_version").fetchone()[0] >= 16 and codex_context.active_compaction(
-                db, time.time_ns() // 1_000_000):
+        if codex_context.active_compaction(db, time.time_ns() // 1_000_000):
             return True
         for updated, raw in db.execute("SELECT updated,trace FROM jobs WHERE status='running'"):
             trace = json.loads(raw)
@@ -286,7 +285,6 @@ class MonitorUpdates:
         self.root = root
         self.loaded_version = installed_version(root)
         self.check_lock = threading.Lock()
-        self.apply_lock = threading.Lock()
         self.checked_at = float("-inf")
         self.latest = None
         self.check_error = ""
@@ -294,7 +292,7 @@ class MonitorUpdates:
     def local_state(self):
         installed = installed_version(self.root)
         return {"installed_version": installed, "reload_required": bool(installed and installed != self.loaded_version),
-                "upgrade_notice": read_notice(self.root)}
+                "upgrade_notice": read_notice(self.root), "custom_fork": True}
 
     def check(self, manual=False):
         state = self.local_state()
@@ -313,7 +311,8 @@ class MonitorUpdates:
             elif version:
                 state["latest_release_version"] = version
             if version_number(state["installed_version"]) and version_number(version) > version_number(state["installed_version"]):
-                state.update(available_version=version, release_highlights=self.latest.get("highlights", []),
+                state.update(available_version=version, release_url=f"https://github.com/{REPO}/releases/tag/v{version}",
+                             release_highlights=self.latest.get("highlights", []),
                              localized_highlights=self.latest.get("localized_highlights"),
                              major_update=major_notice(state["installed_version"], version))
         return state
@@ -326,59 +325,7 @@ class MonitorUpdates:
         return self.local_state()
 
     def install(self, version):
-        if not version_number(version):
-            raise ValueError(localize("无效的更新版本"))
-        if not self.apply_lock.acquire(blocking=False):
-            raise ValueError(localize("另一个面板正在更新，请稍后刷新"))
-        try:
-            current = installed_version(self.root)
-            if not version_number(current) or not (self.root / "mcp_config.json").is_file():
-                raise ValueError(localize("请从已安装的 Monitor 面板更新"))
-            if current == version:
-                return self.local_state()
-            if version_number(version) <= version_number(current) or current != self.loaded_version:
-                raise ValueError(localize("本机版本已变化，请重新加载 Monitor MCP"))
-            if active_jobs():
-                return {**self.local_state(), "waiting_for_tasks": True}
-            release = latest_release()
-            if release["version"] != version:
-                # The user approved exactly the version shown on the button.
-                with self.check_lock:
-                    self.latest, self.check_error, self.checked_at = release, "", time.monotonic()
-                raise ValueError(localize("GitHub 正式版已变化，请重新检查后选择新版"))
-            with tempfile.TemporaryDirectory(prefix="ag-monitor-update-") as tmp:
-                work = Path(tmp)
-                fetch_package(release, work / "release.zip")
-                package = work / "source"
-                package.mkdir()
-                extract_package(work / "release.zip", package, version)
-                if active_jobs():
-                    return {**self.local_state(), "waiting_for_tasks": True}
-                cmd = [sys.executable, "-B", str(package / "install.py"), "install", "--force",
-                       "--target-dir", str(self.root), "--update-from", current, "--json", "--lang", active_language()]
-                result = subprocess.run(cmd, cwd=package, stdin=subprocess.DEVNULL, capture_output=True,
-                                        encoding="utf-8", errors="replace", timeout=150, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-                if result.returncode:
-                    # A second host can finish the same update while this one downloads.
-                    with install_lock(self.root):
-                        if installed_version(self.root) == version:
-                            return self.local_state()
-                    lines = result.stderr.strip().splitlines()
-                    reason = localize("安装器未能完成更新")
-                    if lines:
-                        try:
-                            failure = json.loads(lines[-1])
-                            if failure.get("waiting_for_tasks"):
-                                return {**self.local_state(), "waiting_for_tasks": True}
-                            reason = failure.get("error") or reason
-                        except (ValueError, AttributeError):
-                            pass
-                    raise ValueError(str(reason)[:400])
-            if installed_version(self.root) != version:
-                raise ValueError(localize("更新后的版本验收失败"))
-            return self.local_state()
-        finally:
-            self.apply_lock.release()
+        raise ValueError(localize(FORK_INSTALL_DISABLED))
 
 
 monitor = MonitorUpdates(Path(__file__).resolve().parent)

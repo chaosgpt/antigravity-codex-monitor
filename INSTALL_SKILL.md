@@ -5,7 +5,7 @@ description: Automated deployment, verification, and uninstallation contract for
 
 # Antigravity Codex Monitor — AI Agent 部署契约
 
-本指引供 Antigravity、Claude Code、Codex、Cursor 等自动安装插件时使用。面板已预编译为 `plugin/ui/app.html`，安装 Monitor 只需 Python 3.10+（含 `mcp` 包）和至少一个可用的本机执行器（Codex 或 DeepSeek Harness），无需 Node.js 或 npm。
+本指引供 Antigravity、Claude Code、Codex、Cursor 等自动安装插件时使用。面板已预编译为 `plugin/ui/app.html`，安装 Monitor 只需 Python 3.10+（含 `mcp` 包）和至少一个可用的本机执行器（Codex、DeepSeek Harness 或 OMP），无需 Node.js 或 npm。
 
 **Windows 已安装微软商店版（Microsoft Store）Codex 时，无需额外安装 Codex CLI。** Monitor v2.7.3 起能自动识别桌面端自带的 CLI。即使终端找不到 `codex` 命令，也应先运行下方的环境检查。
 
@@ -28,10 +28,10 @@ python install.py doctor --json
    - 若为 `null`：引导用户在目标 Python 环境中在仓库目录执行 `python -m pip install -r requirements.txt`（或指定已装好 `mcp` 的解释器路径 `--python "<path>"`），不要强行写入不可用的解释器。
    - 若 `major_upgrade` 有值，单独向用户说明当前版本、目标版本以及 DSH 是 2.x 新增的可选执行器。只使用 Codex 的用户可以照常升级。首次安装和 2.x 内的小更新不显示这个跨版提醒。
 
-2. 检查 `executors.codex.available` 和 `executors.dsh.available`。只有一个执行器可用时，首次派单直接使用它。两者都可用时，用户可在首次派单时选择。
+2. 检查 `executors.codex.available`、`executors.dsh.available` 和 `executors.omp.available`。只有一个执行器可用时，首次派单直接使用它。多个执行器可用时，用户可在首次派单时选择。
    - 若 `executors.codex.available` 为 `true`，直接使用检测到的 CLI，跳过独立版安装。顶层的 `codex` 和 `codex_version` 分别给出实际路径和版本。需要核对登录状态时，用该路径运行 `login status`。未登录时，引导用户用同一路径运行 `login`。
    - 若用户要使用 Codex 且检测失败，先查看 `executors.codex.reason`，检查 `ANTIGRAVITY_MONITOR_CODEX_PATH` 是否指向已失效的旧商店路径。若路径已失效，提醒用户清除旧设置后再运行 `doctor`。内置 CLI 随桌面应用更新，无需固定带版本号的路径。仍无可用 CLI 时，再提供 [独立版安装指南](https://developers.openai.com/codex/cli/)。
-   - 对于未自动识别的便携版，在 Monitor MCP 环境中将 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH` 设为对应可执行文件的绝对路径。
+   - 对于未自动识别的便携版，在 Monitor MCP 环境中将 `ANTIGRAVITY_MONITOR_CODEX_PATH`、`ANTIGRAVITY_MONITOR_DSH_PATH` 或 `ANTIGRAVITY_MONITOR_OMP_PATH` 设为对应可执行文件的绝对路径。
 3. `standalone_skill_conflict` 为 `true` 时，安装器会保留已有的独立 `codex-worker` 并跳过同名兼容入口。Monitor 派单统一使用内置的 `monitor-dispatch`。若用户有自定义派单规则引用旧名称，提示更新该引用。
 
 Python 3.10 至 3.13 读取压缩日志需要 `backports.zstd`。在选定的解释器中执行 `python -m pip install -r requirements.txt` 可安装全部依赖。安装器也会检查压缩日志模块，并在缺少时用同一解释器补装。
@@ -51,7 +51,7 @@ python install.py install --json
 python install.py install --python "<PYTHON_EXE_PATH>" --json
 ```
 
-v2.1.1 起可直接在面板点「更新到 v…」。较早的版本用安装器升级一次即可启用。升级已有安装时从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。验收会加载已安装插件的环境设置并确认至少一个执行器可以启动。只验收面板可用 `python install.py verify --panel-only`。沿用可用的原 Python、MCP 设置和工作区命名设置。在 Antigravity App 标准目录升级时，安装器会启用 Monitor 自己的 followup sidecar，首单会等待服务就绪。此前明确指定定时跟进或关闭 sidecar 的设置会保留。MCP 连接名固定为 `monitor`。升级返回后，可直接在原聊天派第一单。
+OMP 分支的面板仅提醒官方版本。升级前把 OMP 提交变基到目标版本，再从变基后的源码目录运行 `python install.py install --force`，再运行 `python install.py verify`。验收会加载已安装插件的环境设置并确认至少一个执行器可以启动。只验收面板可用 `python install.py verify --panel-only`。沿用可用的原 Python、MCP 设置和工作区命名设置。在 Antigravity App 标准目录升级时，安装器会启用 Monitor 自己的 followup sidecar，首单会等待服务就绪。此前明确指定定时跟进或关闭 sidecar 的设置会保留。MCP 连接名固定为 `monitor`。升级返回后，可直接在原聊天派第一单。
 
 安装器会：
 - 将自包含插件目录 `plugin/` 安装至 `~/.gemini/config/plugins/antigravity-codex-monitor/`；

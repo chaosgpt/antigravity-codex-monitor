@@ -38,6 +38,32 @@ def absolute(value):
     return _absolute_path(raw)
 
 
+# Every executor Monitor can dispatch to. The probe and the installers read this
+# list so adding one executor is a one-line change here plus its transport.
+EXECUTOR_NAMES = ("codex", "dsh", "omp")
+
+# Executor CLIs that ship inside a desktop application bundle.
+APP_PACKAGES = {
+    "dsh": {"win_products": ("DeepSeek Harness",),
+            "win_relative": ("resources/runtime/cli/bin", "bin"),
+            "win_local_relative": "Programs/DeepSeek Harness/resources/runtime/cli/bin",
+            "mac_bundle": "com.deepseek.dsh", "mac_app": "DeepSeek Harness.app",
+            "mac_relative": "Contents/Resources/runtime/cli/bin",
+            "linux_ids": ("com.deepseek.dsh", "deepseek-harness", "DeepSeek Harness"),
+            "linux_relative": ("resources/runtime/cli/bin", "bin")},
+    "codex": {"win_products": ("Codex", "OpenAI Codex", "Codex CLI"),
+              "win_relative": ("bin", "resources", "app/resources"),
+              "win_local_relative": "Programs/OpenAI/Codex/bin",
+              "mac_bundle": "com.openai.codex", "mac_app": "Codex.app",
+              "mac_relative": "Contents/Resources",
+              "linux_ids": ("com.openai.codex", "codex-desktop", "codex", "Codex"),
+              "linux_relative": ("resources", "bin")},
+    # omp installs as a single binary next to the shell's PATH (and ~/.local/bin);
+    # it has no OS-registered application bundle to discover.
+    "omp": None,
+}
+
+
 def npm_prefix():
     for key in ("npm_config_prefix", "NPM_CONFIG_PREFIX"):
         prefix = absolute(os.environ.get(key))
@@ -93,8 +119,11 @@ def _windows_store_roots(refresh):
 def windows_install_dirs(name):
     import winreg
 
+    package = APP_PACKAGES.get(name)
+    if not package:
+        return
     relative = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
-    products = {"DeepSeek Harness"} if name == "dsh" else {"Codex", "OpenAI Codex", "Codex CLI"}
+    products = set(package["win_products"])
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
             try:
@@ -143,8 +172,10 @@ def mac_app(bundle):
 
 
 def linux_app_dirs(name):
-    ids = (("com.deepseek.dsh", "deepseek-harness", "DeepSeek Harness") if name == "dsh"
-           else ("com.openai.codex", "codex-desktop", "codex", "Codex"))
+    package = APP_PACKAGES.get(name)
+    if not package:
+        return
+    ids = package["linux_ids"]
     data_dirs = [os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share",
                  *os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")]
     for data in data_dirs:
@@ -166,22 +197,23 @@ def linux_app_dirs(name):
 @lru_cache(maxsize=6)
 def registered_dirs(name, platform, refresh):
     # The visible panel polls frequently. Cache directory metadata, not file existence.
+    package = APP_PACKAGES.get(name)
     if platform == "win32":
         dirs = list(windows_path_dirs())
-        for root in windows_install_dirs(name):
-            dirs.extend([root / "resources/runtime/cli/bin", root / "bin"] if name == "dsh" else
-                        [root / "bin", root / "resources", root / "app/resources"])
+        if package:
+            for root in windows_install_dirs(name):
+                dirs.extend(root / relative for relative in package["win_relative"])
     elif platform == "darwin":
-        bundle_id = "com.deepseek.dsh" if name == "dsh" else "com.openai.codex"
-        bundle_name = "DeepSeek Harness.app" if name == "dsh" else "Codex.app"
-        relative = "Contents/Resources/runtime/cli/bin" if name == "dsh" else "Contents/Resources"
+        if not package:
+            return []
+        bundle_id, bundle_name, relative = package["mac_bundle"], package["mac_app"], package["mac_relative"]
         dirs = [root / relative for root in (mac_app(bundle_id), Path.home() / "Applications" / bundle_name,
                                               Path("/Applications") / bundle_name) if root]
     else:
         dirs = []
-        for root in linux_app_dirs(name):
-            dirs.extend([root / "resources/runtime/cli/bin", root / "bin"] if name == "dsh" else
-                        [root / "resources", root / "bin"])
+        if package:
+            for root in linux_app_dirs(name):
+                dirs.extend(root / relative for relative in package["linux_relative"])
     return dirs
 
 
@@ -204,7 +236,8 @@ def search_dirs(name, platform):
         if appdata:
             yield appdata / "npm"
         if local:
-            yield local / "Programs" / ("DeepSeek Harness/resources/runtime/cli/bin" if name == "dsh" else "OpenAI/Codex/bin")
+            if relative := (APP_PACKAGES.get(name) or {}).get("win_local_relative"):
+                yield local / relative
             yield local / "pnpm"
     else:
         yield os.environ.get("NVM_BIN")
@@ -249,7 +282,7 @@ def terminal_codex(*, system_only=False):
 
 
 def _installed_cli(name):
-    if name not in ("codex", "dsh"):
+    if name not in EXECUTOR_NAMES:
         raise ValueError(f"Unknown executor: {name}")
     windows = sys.platform == "win32"
     extensions = (".exe", ".cmd", ".bat", ".com") if windows else ("",)
@@ -501,8 +534,8 @@ def codex_command(path, *, allow_custom=False):
     raise ValueError(localize("找不到与 npm Codex 配套的安全启动程序"))
 
 
-_version_cache = {name: {} for name in ("codex", "dsh")}
-_version_locks = {name: Lock() for name in ("codex", "dsh")}
+_version_cache = {name: {} for name in EXECUTOR_NAMES}
+_version_locks = {name: Lock() for name in EXECUTOR_NAMES}
 
 
 def _probe(name, path, *, timeout=8):
@@ -565,4 +598,4 @@ def ready_executable(name):
 
 if __name__ == "__main__":
     with use_language(os.environ.get("ANTIGRAVITY_MONITOR_PROBE_LANG") or active_language()):
-        print(json.dumps({name: probe(name) for name in ("codex", "dsh")}, ensure_ascii=True))
+        print(json.dumps({name: probe(name) for name in EXECUTOR_NAMES}, ensure_ascii=True))

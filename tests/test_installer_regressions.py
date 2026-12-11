@@ -93,7 +93,7 @@ class InstallerRegressions(unittest.TestCase):
         alias = target / "skills/codex-worker/SKILL.md"
         with (patch.object(install, "DEFAULT_TARGET", target), patch.object(Path, "home", return_value=self.base),
               patch.object(install, "discover_python", return_value={"path": sys.executable}),
-              patch.object(install, "executor_report", return_value={"codex": {"path": None}, "dsh": {"path": None}})):
+              patch.object(install, "executor_report", return_value={"codex": {"path": None}, "dsh": {"path": None}, "omp": {"path": None}})):
             self.assertFalse(install.install(self.args)["standalone_skill_conflict"])
             workflow = current.read_bytes()
             rules = (target / "rules/AGENTS.md").read_bytes()

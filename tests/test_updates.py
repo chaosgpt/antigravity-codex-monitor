@@ -16,12 +16,14 @@ import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin"))
 import dashboard_server
 import updates
+from monitor_language import use_language
+from test_audit_panel import PAGE, exercise_panel
+from test_multitask_ui import chromium
 
 
 def release_json(version, data=b"fixture"):
@@ -144,18 +146,20 @@ class UpdateTests(unittest.TestCase):
         with patch.object(updates, "open_github", return_value=io.BytesIO(json.dumps(data).encode())):
             status = updates.MonitorUpdates(self.target).check()
         self.assertEqual(status["available_version"], "2.1.4")
+        self.assertIs(status["custom_fork"], True)
+        self.assertEqual(status["release_url"], f"https://github.com/{updates.REPO}/releases/tag/v2.1.4")
         self.assertEqual(status["release_highlights"], ["使用 Git 子模块", "续跑改进"])
         self.assertEqual(updates.release_highlights(None), [])
 
     def test_checks_share_metadata_and_keep_migration_visible_offline(self):
         latest = {"version": "2.10.0"}
-        with patch.object(updates, "latest_release", return_value=latest) as api, patch.object(updates, "fetch_package") as download:
+        with patch.object(updates, "latest_release", return_value=latest) as api, patch.object(subprocess, "run") as installer:
             with ThreadPoolExecutor(max_workers=6) as pool:
                 results = list(pool.map(lambda _: self.manager.check(), range(12)))
             self.assertTrue(all(r["major_update"]["from_version"] == "1.1.2" for r in results))
             self.assertIn("DSH", results[0]["major_update"]["message"])
             api.assert_called_once()
-            download.assert_not_called()
+            installer.assert_not_called()
             self.assertGreater(updates.version_number("2.10.0"), updates.version_number("2.9.9"))
             self.assertIsNone(updates.major_notice("2.0.0", "2.10.0"))
         (self.target / updates.NOTICE_FILE).write_text(json.dumps(updates.major_notice("1.1.0", "2.1.1")))
@@ -186,46 +190,39 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             updates.latest_release()
 
-    def test_clicked_version_does_not_follow_a_newer_tag_or_start_during_a_task(self):
-        with patch.object(updates, "active_jobs", return_value=True), patch.object(updates, "latest_release") as api:
-            self.assertTrue(self.manager.install("2.1.1")["waiting_for_tasks"])
-            api.assert_not_called()
-        with patch.object(updates, "active_jobs", return_value=False), patch.object(updates, "fetch_package") as download:
-            with patch.object(updates, "latest_release", return_value={"version": "2.2.0"}):
-                with self.assertRaisesRegex(ValueError, "正式版已变化"):
-                    self.manager.install("2.1.1")
+    def test_official_install_is_blocked_before_network_or_subprocess(self):
+        with patch.object(updates, "latest_release") as release, \
+             patch.object(updates, "open_github") as network, patch.object(updates, "fetch_package") as download, \
+             patch.object(subprocess, "run") as installer:
+            for language, message in (("zh-CN", "自定义 OMP 分支"), ("en", "custom OMP fork")):
+                with self.subTest(language=language), use_language(language):
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.manager.install("2.8.3")
+            release.assert_not_called()
+            network.assert_not_called()
             download.assert_not_called()
+            installer.assert_not_called()
+        self.assertEqual(updates.installed_version(self.target), "1.1.2")
+
+    def test_package_digest_rejects_corrupt_download(self):
         release = {"size": 3, "digest": hashlib.sha256(b"abc").hexdigest(), "url": "fixture"}
         with patch.object(updates, "open_github", return_value=io.BytesIO(b"bad")):
             with self.assertRaisesRegex(ValueError, "校验失败"):
                 updates.fetch_package(release, self.base / "bad.zip")
-        self.assertEqual(updates.installed_version(self.target), "1.1.2")
 
     @unittest.skipUnless(importlib.util.find_spec("mcp"), "installed MCP SDK required")
-    def test_click_installs_verified_bundle_once_and_notice_can_be_dismissed(self):
+    def test_source_install_preserves_config_and_notice_can_be_dismissed(self):
         version = updates.installed_version(ROOT / "plugin")
-        prefix = f"{updates.NAME}-v{version}/"
-        content = io.BytesIO()
-        with zipfile.ZipFile(content, "w", zipfile.ZIP_DEFLATED) as bundle:
-            bundle.write(ROOT / "install.py", prefix + "install.py")
-            for path in (ROOT / "plugin").rglob("*"):
-                if path.is_file() and "__pycache__" not in path.parts and path.name != "mcp_config.json":
-                    bundle.write(path, prefix + path.relative_to(ROOT).as_posix())
-        archive = content.getvalue()
-        metadata = json.dumps(release_json(version, archive)).encode()
         policy = b'{"custom": true}'
         (self.target / "workspace-names.json").write_bytes(policy)
-        def github(url, _accept):
-            return io.BytesIO(metadata if url == updates.LATEST_API else archive)
-        with patch.object(updates, "open_github", side_effect=github) as api, patch.object(updates, "active_jobs", return_value=False):
-            self.assertEqual(self.manager.check()["available_version"], version)
-            self.assertEqual(api.call_count, 1)
-            response = self.manager.install(version)
-            self.assertTrue(response["reload_required"])
-            self.assertEqual(response["installed_version"], version)
-            self.assertEqual(response["upgrade_notice"]["from_version"], "1.1.2")
-            self.manager.install(version)
-            self.assertEqual(api.call_count, 3)
+        result = subprocess.run([sys.executable, str(ROOT / "install.py"), "install", "--force",
+            "--target-dir", str(self.target), "--update-from", "1.1.2", "--json"],
+            capture_output=True, text=True, check=False, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        response = self.manager.local_state()
+        self.assertTrue(response["reload_required"])
+        self.assertEqual(response["installed_version"], version)
+        self.assertEqual(response["upgrade_notice"]["from_version"], "1.1.2")
         self.assertEqual(json.loads((self.target / "mcp_config.json").read_text()), self.config)
         self.assertEqual((self.target / "workspace-names.json").read_bytes(), policy)
         for name in ("cli_updates.py", "executables.py", "ui/app.html", "skills/monitor-dispatch/SKILL.md"):
@@ -264,7 +261,7 @@ class UpdateTests(unittest.TestCase):
                 conn = HTTPConnection("127.0.0.1", port, timeout=5)
                 headers = {"Content-Type": "application/json", "X-Monitor-Action": "update"}
                 with patch.object(dashboard_server.cli_updates, "check", return_value={"available_version": "2.1.1"}) as check, \
-                     patch.object(updates.monitor, "install", return_value={"installed_version": "2.1.1"}) as install:
+                     patch.object(updates.monitor, "install", wraps=self.manager.install) as install:
                     conn.request("GET", "/api/update")
                     response = conn.getresponse()
                     self.assertEqual(json.load(response)["available_version"], "2.1.1")
@@ -289,7 +286,7 @@ class UpdateTests(unittest.TestCase):
                     headers["Origin"] = f"http://127.0.0.1:{port}"
                     conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
                     response = conn.getresponse()
-                    self.assertEqual(json.load(response)["installed_version"], "2.1.1")
+                    self.assertIn("error", json.load(response))
                     install.assert_called_once_with("2.1.1")
                 with patch.object(dashboard_server, "stop_dispatch", return_value={"requested": True}) as stop:
                     body = json.dumps({"dispatch_id": "selected-job", "run_token": "selected-run"})
@@ -309,3 +306,66 @@ class UpdateTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+
+@unittest.skipUnless(chromium(), "requires Chromium")
+class ForkUpdatePanelTests(unittest.TestCase):
+    def test_fork_offer_keeps_release_notes_and_close_at_both_widths(self):
+        host = PAGE.split("window.addEventListener('message'", 1)[0]
+        self.assertEqual(exercise_panel(ROOT / "plugin/ui/app.html", host + FORK_UPDATE_PANEL), "passed")
+
+
+FORK_UPDATE_PANEL = r'''
+let installs = 0;
+const url = 'https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.9.0';
+const release = {installed_version:'2.8.3', available_version:'2.9.0', custom_fork:true, release_url:url,
+  localized_highlights:{en:['Update highlight'], 'zh-CN':['更新要点']}};
+window.addEventListener('message', ({source,data}) => {
+  if (source !== frame.contentWindow || data.id == null) return;
+  if (data.method === 'ui/initialize') return post({id:data.id, result:{protocolVersion:data.params.protocolVersion,
+    hostInfo:{name:'fork updates test',version:'1'},hostCapabilities:{serverTools:{}},hostContext:{theme:'light'}}});
+  const name = data.params?.name;
+  if (name === 'install_monitor_update') installs++;
+  reply(data.id, name === 'check_monitor_update' ? release : state);
+});
+function check(value, label){if(!value)throw Error(label);}
+async function until(fn, label){
+  for(let i=0;i<180;i++){if(fn())return;await wait(20);}
+  throw Error(label);
+}
+async function click(selector){
+  const el = q(selector);
+  el.scrollIntoView({block:'nearest'});
+  await wait(30);
+  const r = el.getBoundingClientRect();
+  check(!el.disabled && r.width > 0 && r.left >= 0 && r.right <= frame.clientWidth + .5 &&
+    el.contains(doc().elementFromPoint(r.left + r.width/2, r.top + r.height/2)), 'not clickable: '+selector);
+  el.click();
+}
+async function run(){
+  for(const language of ['en','zh-CN']) for(const width of [320,780,781,1240]){
+    frame.style.width = width+'px';
+    state.language = language;
+    const query = '?width='+width+'&language='+language;
+    frame.src = 'panel.html'+query;
+    await until(()=>doc().location.search===query && q('#release-dialog') && !q('#release-update').hidden &&
+      doc().documentElement.lang===language,'release banner '+width+' '+language);
+    if(q('#release-dialog').open)await click('#release-later');
+    check(q('#release-message').textContent.includes(language==='en'?'Custom OMP fork':'自定义 OMP 分支'),'banner copy');
+    await click('#release-action');
+    const notice = q('#release-fork-notice');
+    check(q('#release-dialog').open && !notice.hidden && notice.scrollWidth <= notice.clientWidth+1 &&
+      notice.textContent.includes(language==='en'?'reinstall from source':'从源码重新安装'),'notice');
+    check(q('#release-notes').textContent === release.localized_highlights[language][0],'localized highlight');
+    check(q('#release-install').hidden && q('#release-install').disabled,'install button');
+    q('#release-install').dispatchEvent(new frame.contentWindow.MouseEvent('click'));
+    let opened = '';
+    q('#release-link').addEventListener('click', event=>{event.preventDefault(); opened=event.currentTarget.href;}, {once:true});
+    await click('#release-link');
+    check(opened === url,'release link');
+    await click('#release-later');
+    check(!q('#release-dialog').open && installs === 0,'close without install');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''
