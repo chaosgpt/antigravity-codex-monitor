@@ -1014,6 +1014,25 @@ class OmpRoutingTests(TempHome):
         self.assertEqual((state["omp_model_policy"], state["omp_allow_subagents"], state["executors"]["omp"]["available"]),
                          ("inherit_only", True, True))
 
+    def test_continue_monitor_dispatch_dedup_key_includes_omp_fields(self):
+        captured = []
+
+        def fake_continue(*args, **kwargs):
+            captured.append((args[2], kwargs.get("omp_model"), kwargs.get("omp_allow_subagents")))
+            return {"dispatch_id": args[2], "executor": "omp", "status": "running", "replayed": False}
+
+        with patch.object(routing, "continue_dispatch", side_effect=fake_continue), \
+             patch.object(server, "_compact_state", return_value={"route_executor": "omp", "pending_choice": None}):
+            server.continue_monitor_dispatch("parent-1", "same reply", conversation_id="chat", omp_model="vendor/a", omp_allow_subagents=True)
+            server.continue_monitor_dispatch("parent-1", "same reply", conversation_id="chat", omp_model="vendor/a", omp_allow_subagents=True)
+            server.continue_monitor_dispatch("parent-1", "same reply", conversation_id="chat", omp_model="vendor/b", omp_allow_subagents=True)
+            server.continue_monitor_dispatch("parent-1", "same reply", conversation_id="chat", omp_model="vendor/a", omp_allow_subagents=False)
+        ids = [entry[0] for entry in captured]
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], ids[2])
+        self.assertNotEqual(ids[0], ids[3])
+        self.assertNotEqual(ids[2], ids[3])
+
 
 if __name__ == "__main__":
     unittest.main()
