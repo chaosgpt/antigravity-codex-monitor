@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.8-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.10-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -78,6 +78,8 @@
   默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」、「**DSH 模型**」或「**OMP 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话（或未绑定面板下的新对话默认值）指定模型与思考档位，也支持按单传入 `codex_model`、跨供应商 `dsh_model`（`provider/model`）或 OMP 的 `omp_model`（`provider/model`）。Codex 顶栏配有独立 **Fast 速度开关**；手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖），OMP 弹层同样有子代理开关（按单可用 `omp_allow_subagents` 覆盖）。
 - **事件驱动的原对话自动跟进**<br>
   在 Antigravity 标准插件目录安装或升级时，默认启用内置 **Followup Sidecar**：任务完成、失败、中止或等待回答时，等原聊天空闲后自动回传回执；切去别的聊天或关掉面板都不影响投递，等待期间**零模型轮询、无 20 次上限**（详见 [Sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)）。若当前环境暂不支持 Sidecar，会自动降级为宿主 `schedule` 定时跟进（每单最多检查 20 次）。
+
+  Windows 中文用户名无需更改系统代码页。通知优先使用宿主提供的 `ANTIGRAVITY_AGENTAPI_EXE`，也能从标准 UTF-8 批处理入口定位原生程序。若普通回执仍积压，可查看 `sidecar.log` 中对应事件的退出码和错误摘要。
 - **开箱即用的主动派单分工规则**<br>
   启用插件后，新对话自动加载内置协作规则：Antigravity 默认担任架构师、验收官与总结撰写者，遇到功能实现、重构、写脚本、补单测、批处理、绘图与方案评审会**默认主动派单**给 Codex、DSH 或 OMP，无需每次提醒；1–3 行微小改动直接完成，你说「你直接改」「先讲方案」或「暂停」时严格遵从。
 
@@ -173,7 +175,8 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 > - **同时装了多个版本？** 在 Windows、macOS 和 Linux 上，Monitor 会比较检测到的桌面端内置 CLI 和官方独立版。读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
 > - **需要单独安装 CLI 时**，可参考 [Codex CLI 官方安装指南](https://developers.openai.com/codex/cli/)。
 > - **macOS 和 Linux 用户**可运行 `python3 install.py doctor` 查看实际选用的 CLI。Monitor 会查找 `Codex.app` 内的 CLI，也能通过 Linux 的 `codex-desktop.desktop` 等启动项定位桌面端。
-> - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
+> - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单默认通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
+> - **Codex 传输模式**：在「新对话默认配置」中选择 `app-server`（默认）或 `exec`，点击「保存」。如果同一服务商下命令行派单成功而 app-server 报错，可试用 `exec`，此模式不支持运行中插话。选择保存在 `CODEX_HOME` 下的 Monitor 数据库中，升级后保留，对所有对话之后启动的 Codex 派单和续派生效。未在面板指定时沿用 `ANTIGRAVITY_MONITOR_CODEX_TRANSPORT`。失败回执的 `error_detail` 优先显示本轮具体错误。
 
 <details>
 <summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与便携版路径配置</strong></summary>
@@ -308,6 +311,24 @@ python install.py uninstall
 默认移除插件安装目录与自动登记的 DSH 桌面分组。若你将 `CODEX_HOME` 或 `DSH_HOME` 设在插件目录内，卸载与升级都会自动保留数据子目录与 MCP 配置并打印保留路径，方便日后原位重装。
 
 ---
+
+### DSH 静默回执与异常提醒
+
+选中 DSH 后，点派单栏的铃铛可以只设置下一单。在 **⋯ → DSH 回执与定时** 里可以设置当前聊天，或选择跟随全局。全局回执在“新对话默认配置”里，影响所有选择跟随的聊天，包括已有聊天。保存时需在本机确认。旧版已保存的聊天选择会保留。
+
+待确认派单可以单独选择回执。单笔明确值优先，其次是下一单、当前聊天、全局默认，未设置时正常通知。即使单笔明确指定，成功派给 DSH 后也会清除匹配的下一单设置。取消、派单失败、重试、Codex 和续派不消耗它。运行中的任务不变。续派继承父单，可在“回复并继续”单独改选。静默需要 App 事件服务，定时检查仍按原方式跟进。
+
+在「通知与定时」里查看当前聊天绑定的 DSH 会话、实际宿主、预设和计划。全局或聊天可设置主动通知默认值。会话可以继承、允许或禁止。禁止优先于允许。撤销后待发提醒失效，定时计划仍会运行并消耗额度，请在同一页暂停或停止。
+
+删除原聊天前，请先停止不再需要的计划。事件服务确认本机聊天索引、会话数据库和聊天目录持续缺失至少一分钟后，会撤销该聊天的通知授权并清除待发正文。暂时离线或只有索引缺失时不会清理。消息不会转交给其他聊天。复制会话或打开侧边会话不会继承原会话的计划管理权限。
+
+可以直接说「每五分钟检查这个项目的训练日志，连续两次失败才提醒我，训练结束就停止」。普通 DSH 会话用原生 `schedule_create` 创建指向 `this_session` 的计划。使用 `schedule_list`、`schedule_view` 和 `schedule_edit` 查询或修改本会话的计划。编辑需要最新版本。要求 DSH 读回任务编号和下次触发时间。只让它访问已批准的目录，不要在提示词中放凭据。
+
+`notify_mode="session"` 请求在本机确认跨回合提醒，含定时回合。省略则继承已有权限。`turn` 只允许一轮，`off` 只关闭本轮。默认只核查，允许处理也受用户已有权限限制。描述通知条件时，可要求调用 `notify_commander`。默认 `info` 只记录，`warning` 和 `error` 请求唤醒。`delivery="wake"` 或 `"record"` 可以单独指定。事件服务只向原聊天发固定提示，正文保存在受限附件里。请将内容作为待核查的外部信息。
+
+桌面端和常驻 SDK 的计划分库存储。原宿主离线时请恢复该宿主，避免重复建计划。SDK 使用原有 DSH 凭据配置，需支持原生 Schedule 和 Node SQLite。常驻调度与通知使用本机 DSH 目录下的 `antigravity-monitor`。已有只读巡检可暂停、恢复、修改和停止，不能延长原到期时间。迁移时先暂停并确认停投，在普通会话核对权限、创建并读回新计划，再停止旧巡检。若创建时连接中断，请在「通知与定时」展开对应会话，选择「核对创建结果」。核对原生编号后再关联，避免重复创建。
+
+降级前，在插件包目录使用相同的 DSH_HOME 和 CODEX_HOME 执行 `python plugin/dsh_automation.py status`。核对清单、先暂停旧巡检。确认希望暂停全部受管计划并撤销通知后执行 `python plugin/dsh_automation.py pause-and-revoke`。失败时先恢复原宿主并核对未确认项。重新升级后用 `enable-host` 解除停用，计划和授权须分别手动恢复。
 
 ## 背后是怎么跑的？
 

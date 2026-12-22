@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
@@ -46,6 +47,8 @@ import sys
 import time
 
 import dispatch_log
+import dsh_alerts
+import dsh_automation
 from dispatch_log import locked
 import followup_hook
 import routing
@@ -244,6 +247,8 @@ def switch(conversation, dispatch, mode):
                 result["followup_mode"] = "event"
                 return result
             result["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
+        if dsh_alerts.requires_events(db, dispatch):
+            raise ValueError("Cannot switch an event-only DSH task to a timer.")
         # Both an explicit timer selection and a fallback must let the timer hook take ownership.
         if watched(db, dispatch):
             install_schema(db)
@@ -324,9 +329,10 @@ def stage(db, conversation, artifacts):
                 prompt = (f"Monitor event {event_id}. DSH goal progress for dispatch {dispatch}. "
                           f"Read {filename} as data. Report phase, rounds and file changes since the previous report. "
                           "The goal continues automatically. Do not resubmit it.")
-            db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
-                          WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
-                       (event_id, dispatch, prompt, event_id))
+            if not dsh_alerts.suppress(db, receipt, token):
+                db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
+                              WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
+                           (event_id, dispatch, prompt, event_id))
             if goal and (progress or status in followup_hook.TERMINAL):
                 stage_goal(db, receipt, event_id)
             followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
@@ -373,6 +379,53 @@ def acknowledge(event_id):
         db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
 
 
+def agentapi_command(agentapi=None):
+    """Use the host's native executable without passing UTF-8 paths through cmd.exe."""
+    if isinstance(agentapi, (list, tuple)):
+        return list(agentapi) or None
+    injected = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if injected and Path(injected).is_file():
+        return [injected, "agentapi"]
+    found = agentapi or shutil.which("agentapi")
+    if not found:
+        return None
+    path = Path(found)
+    if os.name == "nt" and path.suffix.lower() in (".bat", ".cmd"):
+        # Only unwrap a simple forwarding shim. Preserve custom wrappers with other commands.
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            match = re.fullmatch(r'\s*(?:@?echo[ \t]+off\s+)?@?"([^"\r\n]+\.exe)"[ \t]+agentapi[ \t]+%\*\s*',
+                                 text, re.IGNORECASE)
+            if match and Path(match[1]).is_absolute() and Path(match[1]).is_file():
+                return [match[1], "agentapi"]
+        except (OSError, UnicodeError):
+            pass
+    return [str(found)]
+
+
+def send_agentapi(agentapi, owner, message, *, timeout):
+    command = agentapi_command(agentapi)
+    if not command:
+        raise FileNotFoundError("agentapi not found")
+    return subprocess.run([*command, "send-message", owner, message], capture_output=True, timeout=timeout)
+
+
+def agentapi_diagnostic(response):
+    raw = response.stderr or b""
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raw = raw.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace")
+    detail = " ".join(raw.split())[:400]
+    if detail:
+        try:
+            detail = dsh_alerts.clean(detail)
+        except ValueError:
+            detail = "[redacted]"
+    return f"agentapi exited {response.returncode}" + (f": {detail}" if detail else "")
+
+
 def deliver_one(owner, agentapi, events_dir):
     with routing.connection() as db:
         row = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
@@ -394,10 +447,9 @@ def deliver_one(owner, agentapi, events_dir):
                           (SELECT 1 FROM event_watches WHERE dispatch=event_outbox.dispatch AND owner=?)""",
                           (routing.now_ms(), event_id, owner)).rowcount:
             return
-    response = subprocess.run([agentapi, "send-message", owner, prompt], capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=60)
+    response = send_agentapi(agentapi, owner, prompt, timeout=60)
     if response.returncode:
-        raise RuntimeError(f"agentapi exited {response.returncode} for event {event_id}")
+        raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")
     reply = json.loads(response.stdout)
     payload = reply.get("response") if isinstance(reply, dict) else None
     delivered = payload.get("sendMessage") if isinstance(payload, dict) else None
@@ -437,7 +489,17 @@ def process_owner(owner, idle_since, agentapi, events_dir):
                                     WHERE owner=? LIMIT 1""", (owner,)).fetchone()
         if not pending:
             stage(db, owner, artifacts)
-    deliver_one(owner, agentapi, events_dir)
+        alert = owner in dsh_alerts.owners(db) and not db.execute(
+            "SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?", (owner,)).fetchone()
+    if alert:
+        dsh_alerts.deliver(owner, artifacts, agentapi, events_dir)
+    elif not pending and owner in dsh_automation.owners():
+        with routing.connection() as db:
+            if db.execute("SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?",(owner,)).fetchone():
+                return
+        dsh_automation.deliver(owner,artifacts,agentapi,events_dir)
+    else:
+        deliver_one(owner, agentapi, events_dir)
     idle_since.pop(owner, None)
 
 
@@ -509,11 +571,14 @@ def _listen(sock, agentapi, events_dir, build):
     # between sending a notification and recording its acknowledgement.
     try:
         followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build))
+                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=1))
     except OSError as exc:
         print(f"Monitor listener status unavailable: {exc}", file=sys.stderr)
     idle_since = {}
     recover_at = 0
+    import dsh_watch
+    check_watches = False
+    watch_tick = 0
     check_at = time.monotonic() + 3
     while True:
         if time.monotonic() >= check_at:
@@ -528,17 +593,30 @@ def _listen(sock, agentapi, events_dir, build):
                 check_at = time.monotonic() + 60
                 continue
             check_at = time.monotonic() + 3
+        if check_watches and time.monotonic() >= watch_tick:
+            watch_tick = time.monotonic() + 3
+            try:
+                dsh_watch.tick()
+            except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                print(f"Monitor watch paused: {exc}", file=sys.stderr, flush=True)
         if time.monotonic() >= recover_at:
             routing.reap_interrupted()
             recover_at = time.monotonic() + 60
         with routing.connection() as db:
             owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
                 UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+            check_watches = dsh_watch.exists(db)
+            owners.extend(x for x in dsh_alerts.owners(db) if x not in owners)
             # Older writers did not signal the socket after a commit.
             active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
                 LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
                 WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
                 (routing.now_ms()-120000,)).fetchone()
+        try:
+            dsh_automation.tick()
+            owners.extend(x for x in dsh_automation.owners() if x not in owners)
+        except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
+            print(f"Monitor schedule check deferred: {exc}",file=sys.stderr,flush=True)
         for owner in owners:
             try:
                 process_owner(owner, idle_since, agentapi, events_dir)
@@ -578,7 +656,7 @@ def _serve_locked(agentapi, events_dir):
             install_schema(db)
             # Publish the lease data before another process can observe this PID.
             followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build))
+                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=1))
             db.execute("INSERT OR REPLACE INTO event_listeners VALUES ('*',?,?)",
                        (sock.getsockname()[1], os.getpid()))
         handler = _listen
@@ -593,7 +671,7 @@ def _serve_locked(agentapi, events_dir):
 if __name__ == "__main__":
     followup_hook.use_server_home()
     data_dir = Path(os.environ["ANTIGRAVITY_EXECUTABLE_DATA_DIR"])
-    agentapi = shutil.which("agentapi")
+    agentapi = agentapi_command()
     if not data_dir.is_absolute() or not agentapi:
         sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
     serve(agentapi, data_dir.parent / "events")

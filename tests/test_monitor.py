@@ -37,7 +37,16 @@ def load(name, path):
 class MonitorTests(unittest.TestCase):
     def setUp(self):
         # Keep plain test workspaces outside the source Git repository, on the same drive.
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT.parent)
+        parent = ROOT.parent
+        if any((p / '.git').exists() for p in (parent, *parent.parents)):
+            # A nested checkout still has an enclosing worktree. The launch
+            # fixtures use a stub git and must not inherit that repository.
+            temp = Path(tempfile.gettempdir()).resolve()
+            if temp.drive == ROOT.drive and not any((p / '.git').exists() for p in (temp, *temp.parents)):
+                parent = temp
+            else:
+                parent = next(p.parent for p in reversed((parent, *parent.parents)) if (p / '.git').exists())
+        self.temp = tempfile.TemporaryDirectory(dir=parent)
         self.path = Path(self.temp.name)
         home = patch.object(Path, "home", return_value=self.path)
         home.start()
@@ -846,7 +855,9 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 42)
+        self.assertEqual(len(tools), 43)
+        control = next(t for t in tools if t.name=="control_dsh_watch")
+        self.assertEqual(control.model_dump(by_alias=True)["_meta"]["ui"]["visibility"],["app"])
         by_name = {t.name: t.model_dump(by_alias=True)["inputSchema"]["properties"] for t in tools}
         self.assertNotIn("organize_dsh_history", by_name)
         self.assertNotIn("regroup_history", by_name["save_global_defaults"])
@@ -1645,7 +1656,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.8')
+        self.assertEqual(manifest['version'],'2.8.10')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

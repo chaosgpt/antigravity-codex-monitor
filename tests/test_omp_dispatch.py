@@ -694,7 +694,7 @@ class OmpMigrationTests(TempHome):
                          VALUES ('legacy','deepseek-flash','low',0)""",
             ):
                 db.execute(statement)
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), routing.SCHEMA_VERSION)
 
     def version(self):
         with closing(sqlite3.connect(routing.database())) as db:
@@ -716,7 +716,7 @@ class OmpMigrationTests(TempHome):
         with patch.object(routing, "executable", return_value=None):
             self.assertIsNone(routing.context_state("chat")["pending_choice"])
         routing.migrate_existing_database()
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), routing.SCHEMA_VERSION)
         with closing(sqlite3.connect(routing.database())) as db:
             db.row_factory = sqlite3.Row
             tables = {row["name"]: row["sql"] for row in db.execute("SELECT name,sql FROM sqlite_master")}
@@ -788,7 +788,7 @@ class OmpMigrationTests(TempHome):
         self.assertEqual(self.version(), 16)
 
         routing.migrate_existing_database()
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), routing.SCHEMA_VERSION)
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT version FROM omp_schema_meta WHERE id=1").fetchone()[0], 1)
             for table, columns in (
@@ -834,7 +834,7 @@ class OmpMigrationTests(TempHome):
             db.execute("PRAGMA user_version=20")
         with routing.connection(True):
             pass
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), routing.SCHEMA_VERSION)
         self.assertEqual(self.snapshot(), first)
 
     def test_worker_reuses_connection_only_after_omp_migration(self):

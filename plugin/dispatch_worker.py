@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -282,6 +283,8 @@ def run_dsh(job, trace, diagnostics, control=None):
             next_report = time.monotonic() + interval
             control_sent = False
         native = dsh_native.prepare(job,trace,private,env) if job.get("dsh_options") is not None else None
+        if job.get("notify_turn") and not native:
+            raise ValueError("Turn notifications require a native DSH session.")
         if native:
             args, body = native
         else:
@@ -388,6 +391,13 @@ def run_dsh(job, trace, diagnostics, control=None):
                                     r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
                         except OSError as error:
                             trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
+                elif native and job.get("notify_turn") and record.get("type")=="monitor_alert":
+                    try:
+                        with routing.connection(True) as db:
+                            routing.dsh_alerts.enqueue(db,job["id"],job["attempt_id"],record.get("sessionId"),
+                                                      record.get("callId"),record.get("data"))
+                    except (ValueError, OSError, sqlite3.Error):
+                        trace["events"].append(dict(kind="commentary", ts="", text="Monitor rejected a DSH alert."))
                 elif native and record.get("type") == "final" and current_assistant_message(trace, record):
                     trace.update(dsh_delivery="finished", dsh_end_seq=record.get("seq"))
                     project_event(trace,record,routing.now_ms(),detect_final=not goal_mode)
@@ -476,7 +486,7 @@ def run_codex(job, trace, diagnostics):
     cli = routing.executable("codex")
     if not cli:
         raise ValueError(localize("找不到 Codex 启动程序"))
-    if os.environ.get("ANTIGRAVITY_MONITOR_CODEX_TRANSPORT") != "exec":
+    if os.environ.get(routing.TRANSPORT_ENV) != "exec":
         import codex_app_server
         return codex_app_server.run(cli, job, trace, diagnostics, sys.modules[__name__])
     import model_catalog
@@ -553,6 +563,8 @@ def run_codex(job, trace, diagnostics):
             if code:
                 trace["events"].append(dict(kind="commentary", ts="",
                     text=error_message or localize("Codex CLI 退出，状态码 {0}。", code)))
+                if error_message:
+                    trace["error_detail"] = error_message[:600]
     if code in (130, 137, 143, -1073741510, 3221225786) or code < 0:
         return "aborted"
     return "completed" if code == 0 else "failed"
@@ -668,7 +680,12 @@ def main(job_id, attempt=None):
                 job["dsh_options"] = json.loads(config[0])
             check_cancel()
             if job["executor"] == "dsh":
-                status = run_dsh(job, trace, diagnostics, control)
+                import dsh_watch
+                if dsh_watch.await_setup(job,trace):
+                    publish_session(job,trace,trace["session_id"])
+                    status="completed"
+                else:
+                    status = run_dsh(job, trace, diagnostics, control)
             elif job["executor"] == "omp":
                 import omp_rpc_server
                 status = omp_rpc_server.run(job, trace, diagnostics, sys.modules[__name__])

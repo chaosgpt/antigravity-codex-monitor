@@ -873,6 +873,8 @@ ${fs.readFileSync(path.join(here, 'task-tools.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'inspection.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'trail.css'), 'utf8')}
 </style>
 </head>
 <body>
@@ -956,6 +958,7 @@ ${dshLicense}
             <span class="fast-word">Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="恢复跟随 Codex 速度配置" aria-label="恢复跟随 Codex 速度配置">${toolbarIcon('M3.5 4.5v4h4M4 8a6.4 6.4 0 1 1 .9 6.1')}</button>
         </span></span>
+        <button type="button" id="route-receipt" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span></button>
         <div class="route-settings">
           <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
             <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
@@ -974,7 +977,7 @@ ${dshLicense}
             ${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}
             ${toolbarIcon('M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM10 5.5V10l3 2')}
           </button>
-          <p id="followup-tip" role="tooltip" popover="manual" hidden><strong id="followup-current"></strong><span id="followup-detail"></span></p>
+          <div id="followup-tip" role="tooltip" popover="manual" hidden><strong id="followup-current"></strong><span id="followup-detail"></span><button id="inspection-shortcut" type="button" hidden></button></div>
         </div>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -1019,6 +1022,7 @@ ${dshLicense}
         </button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+              <button role="menuitem" type="button" id="inspection-entry" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span><small></small></button>
               <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
               <button role="menuitem" type="button" id="menu-export-all" data-export-all aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出整个 Antigravity 对话</button>
               <button role="menuitem" data-target="workspace-btn" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>${workspaceIcon}当前工作区<span id="menu-workspace-value"></span></button>
@@ -1032,6 +1036,16 @@ ${dshLicense}
           </span>
       </div>
     </header>
+    <dialog id="inspection-dialog" aria-labelledby="inspection-title">
+      <div class="iw-top"><div class="iw-row">
+        <svg class="iw-brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>
+        <div><h2 id="inspection-title"></h2><small id="iw-owner"></small></div>
+        <button type="button" id="iw-close" data-operation="close" autofocus>×</button></div>
+        <nav><button type="button"></button><button type="button" data-operation="schedules"></button><button type="button"></button></nav>
+      </div>
+      <div id="iw-content"></div>
+      <div id="iw-foot"><div id="iw-status" role="status"></div><div id="iw-actions"></div></div>
+    </dialog>
     <details id="codex-context" hidden>
       <summary>
         <span class="ctx-label"></span><strong></strong>
@@ -1111,6 +1125,7 @@ ${dshLicense}
       <button type="button" role="menuitem" data-copy-session hidden>${toolbarIcon('M8.5 7h7A1.5 1.5 0 0 1 17 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 15.5v-7A1.5 1.5 0 0 1 8.5 7ZM4 13a1.5 1.5 0 0 1-1-1.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4')}复制 Session ID</button>
       <button type="button" role="menuitem" data-export-session aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出完整子会话</button>
       <div role="separator" hidden></div>
+      <button type="button" role="menuitem" id="menu-watch-task" hidden aria-haspopup="dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span></button>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
       <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
@@ -1242,6 +1257,22 @@ ${dshLicense}
             <button type="button" data-default-speed="fast" aria-pressed="false">Fast</button>
           </div>
         </section>
+        <section id="defaults-transport" class="model-section" aria-labelledby="defaults-transport-label" hidden>
+          <div class="model-field-heading"><span id="defaults-transport-label">Codex 传输模式</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-transport-label">
+            <button type="button" data-codex-transport="app-server">app-server</button>
+            <button type="button" data-codex-transport="exec">exec</button>
+          </div>
+          <small class="model-note">所有对话的新派单和续派都会使用此模式。默认用 app-server，若服务商仅支持命令行，可选 exec。exec 不支持运行中插话。</small>
+        </section>
+        <section id="defaults-receipts" class="model-section" aria-labelledby="defaults-receipt-label" hidden>
+          <div class="model-field-heading"><span id="defaults-receipt-label">DSH 全局默认回执</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-receipt-label">
+            <button type="button" data-default-receipt="normal">正常通知</button>
+            <button type="button" data-default-receipt="silent">静默完成</button>
+          </div>
+          <small class="model-note">对继承全局设置的聊天生效。静默仅跳过事件模式的普通成功通知。</small>
+        </section>
         <section class="model-section" aria-labelledby="defaults-models-label">
           <div class="model-field-heading"><span id="defaults-models-label">默认模型与思考强度</span></div>
           <div class="defaults-model-links">
@@ -1268,6 +1299,10 @@ ${dshLicense}
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <div id="choice-followup"></div>
+      <label id="pending-receipt" class="receipt-choice" hidden>本单 DSH 回执<select id="pending-receipt-value">
+        <option value=""></option><option value="normal">正常通知</option><option value="silent">静默完成</option>
+      </select></label>
+      <small class="model-note" id="pending-receipt-hint" hidden></small>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden></p>
       <div class="choice-actions">

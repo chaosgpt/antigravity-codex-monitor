@@ -112,6 +112,9 @@ def _panel_context(conversation, cwd=""):
             pending = context["pending_choice"]
             context["configured_fast"] = model_catalog.configured_fast(
                 conversation, pending["cwd"] if pending else cwd, pending, cli=cli)
+    if context and conversation:
+        import dsh_watch
+        context.update(dsh_watch.panel(conversation))
     return context
 
 
@@ -238,10 +241,21 @@ def open_codex_monitor(
     dsh_permission: Annotated[str | None, Field(description="Explicitly authorized DSH permission preset for a new or resumed session, within mode limits.")] = None,
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
+    receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
+    notify_mode: Annotated[Literal["off","turn","session","watch"] | None, Field(description="Off for this turn, turn only, confirmed session notifications (including scheduled turns), or manage an existing watch. For scheduling, ask ordinary DSH to use schedule_create with this_session.")] = None,
+    watch_request: Annotated[dict | None, Field(description="Existing watch action update/pause/resume/stop, dispatches in this chat, interval_minutes, duration_minutes and optional stale_minutes. With explicit consent: include_progress (bounded excerpts), review (rule up to 400 chars), logs (up to 3 absolute local text log paths), response (diagnose or supervise within existing permissions), extended (12 tasks, 7 days).")] = None,
+    watch_revision: Annotated[int | None, Field(description="Current watch revision for edits.")] = None,
     report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
+    try:
+        alerts = routing.dsh_alerts.authorize(locals())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text",text=str(exc))],
+                              structuredContent={"error":str(exc)},isError=True)
+    if alerts and not prompt:
+        return _state_error(ValueError("Submit a DSH task with these options."))
     if prompt:
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
                                                      effort, resume_session_id, codex_speed, codex_model,
@@ -249,7 +263,7 @@ def open_codex_monitor(
                                                      dsh_allow_subagents=dsh_allow_subagents,
                                                      omp_model=omp_model, omp_allow_subagents=omp_allow_subagents,
                                                      workspace_mode=workspace_mode, dsh_mode=dsh_mode, dsh_agent=dsh_agent,dsh_permission=dsh_permission,
-                                                     goal_rounds=goal_rounds, report_minutes=report_minutes),
+                                                     goal_rounds=goal_rounds, report_minutes=report_minutes, **({"alerts":alerts} if alerts else {})),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
         try:
@@ -311,6 +325,10 @@ def continue_monitor_dispatch(
     dsh_allow_subagents: Annotated[
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
+    receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
+    notify_mode: Annotated[Literal["off","turn","session","watch"] | None, Field(description="Off this turn, turn only, confirmed session notifications, or manage an existing watch. Omit to inherit session access.")] = None,
+    watch_request: Annotated[dict | None, Field(description="Existing watch action update/pause/resume/stop, dispatches in this chat, interval_minutes, duration_minutes and optional stale_minutes. With explicit consent: include_progress (bounded excerpts), review (rule up to 400 chars), logs (up to 3 absolute local text log paths), response (diagnose or supervise within existing permissions), extended (12 tasks, 7 days).")] = None,
+    watch_revision: Annotated[int | None, Field(description="Current watch revision for edits.")] = None,
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
     omp_model: Annotated[
@@ -320,18 +338,23 @@ def continue_monitor_dispatch(
         bool | None, Field(description="OMP subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
 ) -> CallToolResult:
+    try:
+        alerts = routing.dsh_alerts.authorize(locals())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text",text=str(exc))],
+                              structuredContent={"error":str(exc)},isError=True)
     # Retries after a lost response must resolve to the original transaction,
     # even when that child is already the new native head.
     child = dispatch_id or "reply-" + hashlib.sha256(json.dumps([
         conversation_id, parent_dispatch_id, reply, expected_parent_revision, origin, effort,
         codex_speed, codex_model, dsh_model, dsh_allow_subagents, dsh_permission, mode,
         omp_model, omp_allow_subagents,
-    ]).encode()).hexdigest()
+    ] + ([alerts] if alerts else [])).encode()).hexdigest()
     return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
         codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
         dsh_permission=dsh_permission, mode=mode,
-        omp_model=omp_model, omp_allow_subagents=omp_allow_subagents),
+        omp_model=omp_model, omp_allow_subagents=omp_allow_subagents, **({"alerts":alerts} if alerts else {})),
         conversation_id, focus_dispatch_id=child)
 
 
@@ -416,6 +439,37 @@ def reply_to_monitor_question(
         return CallToolResult(content=[TextContent(type="text", text=str(exc))],
                               structuredContent={"error": str(exc), "code": getattr(exc, "code", "question_reply_failed")},
                               isError=True)
+
+
+@mcp.tool(
+    name="control_dsh_watch", title="管理只读巡检 / Manage read-only watch",
+    description="Panel only. Requires local confirmation and the current watch revision.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+def control_dsh_watch(
+    conversation_id: Annotated[str, Field(description="Original Antigravity conversation ID.")],
+    watch_id: Annotated[str, Field(description="ID of the displayed DSH watch.")],
+    watch_revision: Annotated[int, Field(description="Exact revision shown by the panel.")],
+    action: Annotated[Literal["inspect","settings","create","update","pause","resume","stop","override","automation"], Field(description="Panel settings, schedule or watch operation.")],
+    data: Annotated[dict | None, Field(description="Bound panel request. Changes require confirmation.")] = None,
+) -> CallToolResult:
+    import dsh_watch
+    try:
+        if action=='create':
+            raise ValueError("New watches use ordinary DSH sessions. Describe the schedule in your task.")
+        if action=='automation':
+            import dsh_automation
+            result = dsh_automation.control(conversation_id,data or {})
+        else:
+            result = dsh_watch.panel_action(conversation_id, watch_id, watch_revision, action, data or {})
+            if action=='inspect':
+                import dsh_automation
+                result['automation']=dsh_automation.panel(conversation_id)
+    except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+        return CallToolResult(content=[TextContent(type="text",text=str(exc))],
+                              structuredContent={"error":str(exc)},isError=True)
+    return CallToolResult(content=[], structuredContent=result)
 
 
 @mcp.tool(
@@ -1042,7 +1096,9 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
         message = _dispatch_message(receipt, state.get("route_executor"))
-        if state.get("followup_mode") == "event":
+        if receipt.get("receipt_policy") == "silent":
+            message += " Ordinary DSH success stays silent. Monitor handles exceptions. Do not schedule a timer."
+        elif state.get("followup_mode") == "event":
             message += " Monitor sidecar will notify this conversation. No timer or listener command is needed."
         elif "followup_artifact" in state:
             if state.get("followup_fallback"):
@@ -1215,7 +1271,9 @@ def save_new_chat_models(
     title="保存新对话全局默认配置 / Save new chat global defaults",
     description=(
         "Panel-UI-only tool (visibility=['app']). Persist machine-wide defaults for future conversations: "
-        "default_executor (ask, codex, dsh, omp), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast)."
+        "default_executor (ask, codex, dsh, omp), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast). "
+        "codex_transport applies to subsequent Codex launches in all chats. "
+        "The DSH completion receipt applies to new tasks in every inheriting chat."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -1237,8 +1295,13 @@ def save_global_defaults(
     ] = None,
     conversation_id: Annotated[str, Field(description="Optional current Antigravity conversation ID to refresh panel context.")] = "",
     cwd: Annotated[str, Field(description="Optional workspace path for model discovery.")] = "",
+    dsh_receipt: Annotated[Literal["normal","silent"] | None, Field(description="Default completion receipt for new DSH tasks in inheriting chats.")] = None,
+    receipt_revision: Annotated[int | None, Field(description="Global receipt revision displayed when choosing the new default.")] = None,
+    codex_transport: Annotated[Literal["app-server", "exec"] | None, Field(
+        description="Transport for future Codex launches in all chats. Omit to preserve the current setting.")] = None,
 ) -> CallToolResult:
     result = _defaults_result(lambda: routing.save_global_defaults(
+        dsh_receipt=dsh_receipt, receipt_revision=receipt_revision, codex_transport=codex_transport,
         default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
         conversation=conversation_id, chat_workspace_mode=chat_workspace_mode,
         dsh_defaults=dsh_defaults, chat_dsh=chat_dsh), conversation_id, cwd)
@@ -1459,9 +1522,10 @@ def confirm_monitor_dispatch(
     conversation_speed: Annotated[
         str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
     ] = None,
+    dsh_receipt: Annotated[Literal["normal","silent"] | None, Field(description="Optional completion receipt override for this pending DSH dispatch only.")] = None,
 ) -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
-                                               conversation_speed=conversation_speed),
+                                               conversation_speed=conversation_speed, panel_receipt=dsh_receipt),
                          conversation_id, dispatch_id, cwd=cwd)
 
 

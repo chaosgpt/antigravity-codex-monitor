@@ -2,6 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { openInspection, renderInspection, type Inspection } from './inspection';
 import { bindPicker, positionPicker, togglePicker } from './picker';
 import { wireDeckSize } from './deck-size';
 import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
@@ -12,6 +13,7 @@ import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
 type Executor = 'codex' | 'dsh' | 'omp';
+type CodexTransport = 'app-server' | 'exec';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type WorkspaceMode = 'auto' | 'in-place' | 'worktree';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
@@ -130,6 +132,7 @@ type DashboardState = {
   history_keys?: [string, string, string][];
   write_sandbox?: string;
   configured_fast?: boolean | null;
+  dsh_inspection?: Inspection;
   conversation_id?: string;
   route_executor?: Executor | null;
   followup_mode?: FollowupMode;
@@ -153,13 +156,16 @@ type DashboardState = {
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
   global_defaults?: {
+    codex_transport?: CodexTransport;
+    dsh_receipt?: 'normal' | 'silent';
+    receipt_revision?: number;
     default_executor: 'ask' | Executor;
     workspace_mode: WorkspaceMode;
     codex: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; speed: CodexSpeed };
     omp: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; allow_subagents: boolean };
     dsh: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; allow_subagents: boolean };
   };
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_omp_model?: string | null; requested_dsh_allow_subagents?: number | null; requested_omp_allow_subagents?: number | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; receipt_policy?: 'normal' | 'silent'; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_omp_model?: string | null; requested_dsh_allow_subagents?: number | null; requested_omp_allow_subagents?: number | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -176,7 +182,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.8' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.10' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -221,6 +227,7 @@ type QuestionDraft = {address: QuestionAddress; question?: PendingQuestion; answ
   sending: boolean; error: string; receipt?: QuestionReceipt};
 const questionDrafts = new Map<string, QuestionDraft>();
 let choiceSpeedDraft: {dispatchId: string; fast: boolean} | undefined;
+let pendingReceipt: {owner:string; id:string; value:string} | undefined;
 const editorPositions = new Map<string, {editor: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection']}>();
 
 let state: DashboardState =
@@ -256,6 +263,36 @@ let historyConversation = '';
 function panelConversation(): string {
   return hostConversation || historyConversation || viewedConversation || '';
 }
+function currentScopeOwner(): string {
+  if (hostConversation) return hostConversation;
+  // Overview may auto-select a task. A standalone task never inherits the last chat.
+  const selected = state.sessions?.find(s => rowKey(s) === selectedKey);
+  return (state.pending_choice ? state.conversation_id :
+    selected ? selected.conversation_id : (viewedConversation ?? state.conversation_id)) || '';
+}
+
+function setHistoryScope(all: boolean, afterSync?: () => void): void {
+  if (choiceBusy) { syncHistoryScopes(); return; }
+  const target = all ? '' : currentScopeOwner();
+  if (!all && !target) {
+    syncHistoryScopes();
+    releasePanel?.showHint(tr("请先选择属于反重力对话的任务。"));
+    return;
+  }
+  historyConversation = hostConversation ? '' : target;
+  allHistory = all;
+  syncHistoryScopes();
+  stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
+  void pollNow(afterSync);
+}
+
+function switchToInspection(target: string): void {
+  if (!target || !allHistory || currentScopeOwner() !== target || !app || demoMode || isWebMode) return;
+  setHistoryScope(false, () => {
+    if (!allHistory && panelConversation() === target && state.conversation_id === target) openInspection();
+  });
+}
+
 let deferredDispatch = '';
 const confirmingDispatches = new Map<string, Executor>();
 const dispatchedChoices = new Set<string>();
@@ -1457,6 +1494,19 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     menuReset.hidden = !showCodexSpeed || fast === 'inherit';
     menuReset.disabled = choiceBusy || !bound || state.executors?.codex?.available === false;
   }
+  const owner = state.conversation_id;
+  const inspectOwner = app && !demoMode && bound && !allHistory && owner && (!hostConversation || hostConversation === owner) ? owner : '';
+  renderInspection(inspectOwner, inspectOwner ? state.dsh_inspection : undefined, language === 'en', async (action,id,revision,data) => {
+    if (!app || !owner || state.conversation_id !== owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
+    const result = await app.callServerTool({name:'control_dsh_watch', arguments:{
+      conversation_id:owner, watch_id:id, watch_revision:revision, action,data,
+    }}, {timeout:260000});
+    if(action!=='inspect'){lastFingerprint='';void pollNow()}
+    const reply=result.structuredContent as any;
+    if (result.isError) throw Error(reply?.error||'');
+    return reply;
+  }, app && !demoMode && !isWebMode && allHistory && !state.new_chat_defaults
+    ? {target:currentScopeOwner(), select:switchToInspection} : undefined);
   const hideAccess = !app || state.write_sandbox !== 'full-access';
   const fullAccess = document.getElementById('full-access-note');
   if (fullAccess) fullAccess.hidden = hideAccess;
@@ -1467,6 +1517,45 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const waiting = !!pending && bound;
   const sendingTo = pending && confirmingDispatches.get(pending.dispatch_id);
   const verifying = !!pending && choiceChecks.has(pending.dispatch_id);
+  const nextReceipt = document.getElementById('route-receipt') as HTMLButtonElement | null;
+  const pref = state.dsh_inspection?.preferences;
+  const effectiveReceipt = pref?.next_policy || pref?.policy || state.global_defaults?.dsh_receipt || 'normal';
+  const silent = effectiveReceipt === 'silent';
+  const normalLabel = language==='en' ? 'Normal' : '正常通知';
+  const silentLabel = language==='en' ? 'Silent' : '静默完成';
+  if (nextReceipt) {
+    nextReceipt.hidden = !inspectOwner || !showRoute || route!=='dsh' || !state.global_defaults?.dsh_receipt;
+    nextReceipt.disabled = choiceBusy;
+    nextReceipt.dataset.silent = String(silent);
+    nextReceipt.querySelector('span')!.textContent = language==='en' ? (silent?'Silent':'Receipts') : (silent?'静默':'回执');
+    nextReceipt.title = (language==='en'?'Next DSH receipt · ':'下一单 DSH 回执 · ')+(silent?silentLabel:normalLabel);
+    nextReceipt.setAttribute('aria-label',nextReceipt.title);
+    nextReceipt.onclick = () => openInspection(0,'',nextReceipt,true);
+  }
+  if (!pending || pendingReceipt?.owner !== owner || pendingReceipt?.id !== pending.dispatch_id) pendingReceipt=undefined;
+  const picker = document.getElementById('pending-receipt-value') as HTMLSelectElement | null;
+  if (picker) {
+    const visible = !!(waiting && inspectOwner && !requested && available.includes('dsh') && state.global_defaults?.dsh_receipt);
+    document.getElementById('pending-receipt')!.hidden = !visible;
+    const timer = pending?.followup_mode==='timer';
+    const needsEvents = timer && pref?.next_policy==='silent';
+    picker.options[0].textContent = (language==='en'?'Inherit · ':'继承 · ')+
+      (silent && (!timer || needsEvents) ? silentLabel : normalLabel);
+    picker.querySelector<HTMLOptionElement>('option[value=silent]')!.disabled = timer;
+    picker.value = pending?.receipt_policy || pendingReceipt?.value || '';
+    picker.disabled = !visible || choiceBusy || !!sendingTo || verifying || !!pending?.receipt_policy;
+    picker.onchange = () => {
+      if (owner && pending) pendingReceipt = {owner,id:pending.dispatch_id,value:picker.value};
+      render();
+    };
+    const hint = document.getElementById('pending-receipt-hint')!;
+    hint.hidden = !visible || !(pref?.next_policy && picker.value || pending?.receipt_policy || timer && silent);
+    hint.textContent = timer && silent && !picker.value ? (needsEvents ?
+      (language==='en'?'Silent needs App events. Choose Normal for this task to continue.':'静默需要 App 事件。请选择本单正常通知后继续。') :
+      (language==='en'?'Timer follow-up keeps normal delivery.':'定时检查仍按正常方式跟进。')) : pref?.next_policy ?
+      (language==='en'?'This choice overrides and consumes the next DSH setting.':'本单指定优先，派给 DSH 后清除下一单设置。') :
+      (language==='en'?'Receipt specified by this dispatch.':'派单已指定回执方式。');
+  }
   (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy || !!sendingTo || verifying;
   if (!pending) deferredDispatch = '';
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
@@ -1485,7 +1574,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || info?.available === false || !!(btn.dataset.pick && requested && executorMeta(key).blockedByCodexModelRequest);
+      || info?.available === false || !!(btn.dataset.pick && requested && executorMeta(key).blockedByCodexModelRequest)
+      || !!(btn.dataset.pick === 'dsh' && pending?.followup_mode==='timer' && pref?.next_policy==='silent' && picker && !picker.value);
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
       btn.dataset.unavailable = String(info?.available === false);
@@ -1541,8 +1631,10 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   try {
     const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
       dispatch_id:id, executor, conversation_id:conversation, ...speed, ...preference,
+      ...(executor==='dsh' && !pending.receipt_policy && pendingReceipt?.owner===conversation &&
+          pendingReceipt.id===id && pendingReceipt.value ? {dsh_receipt:pendingReceipt.value} : {}),
       ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
-    }});
+    }}, {timeout:260000});
     const data = response.structuredContent;
     if (response.isError || !isDashboardState(data) || data.conversation_id !== conversation
         || data.focus_dispatch_id !== id || data.pending_choice?.dispatch_id === id) {
@@ -1600,7 +1692,7 @@ async function submitSetting(name: string, args: Record<string, unknown>, saved?
   try {
     const callArgs = { ...args, ...(conversation ? {conversation_id: conversation} : {}),
       ...(conversation && conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) };
-    const res = await app.callServerTool({ name, arguments: callArgs });
+    const res = await app.callServerTool({ name, arguments: callArgs },args.dsh_receipt?{timeout:260000}:undefined);
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
     const result = res.structuredContent;
     const data = defaults && !conversation && result && typeof result === 'object'
@@ -2543,6 +2635,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
           <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
+          ${executor==='dsh' && app && !allHistory && !demoMode && received.continue_revision && !canSteer(received) &&
+            received.conversation_id===state.conversation_id ? `<label class="receipt-choice">${language==='en'?'Receipt':'本次回执'}
+            <select data-receipt><option value="">${language==='en'?'Inherit':'继承父单'}</option><option value="normal">${language==='en'?'Normal':'正常通知'}</option><option value="silent">${language==='en'?'Silent':'静默完成'}</option></select></label>` : ''}
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
           <p role="alert" hidden></p></form></details>` : ''}</div>`;
     });
@@ -2695,6 +2790,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   const conversation = next.conversation_id || '';
   const reset = conversation !== (state.conversation_id || '');
   if (reset) {
+    receiptDrafts.clear();
     deckExpanded = false;
     deckFolded = undefined;
     // Never carry an open settings dialog to another chat.
@@ -2996,7 +3092,7 @@ function startPanelTimers() {
   scheduleClock();
 }
 
-async function pollNow(): Promise<void> {
+async function pollNow(afterSync?: () => void): Promise<void> {
   if (demoMode) return;
   const epoch = stateEpoch;
   const localeAtRequest = languageRevision;
@@ -3070,6 +3166,7 @@ async function pollNow(): Promise<void> {
     }
     quietPolls = data.changed === false ? Math.min(6, quietPolls + 1) : 0;
     applyIncoming(next, check?.focusOnStart === false);
+    if (epoch === stateEpoch && data.changed !== false) afterSync?.();
     if (selectedKey !== requestedRow && state.sessions?.some(s => rowKey(s) === selectedKey && s.history_preview)) {
       window.setTimeout(() => { if (epoch === stateEpoch) void pollNow(); }, 0);
     }
@@ -3193,6 +3290,7 @@ function wireOverflowMenu(): void {
     close(true);
     // A check can disable its own button before this click bubbles up.
     if (button.disabled) return;
+    if (button.id === 'inspection-entry') { openInspection(); return; }
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
     } else if (button.id === 'menu-reset') {
@@ -3232,7 +3330,8 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed };
+type DefaultsDraft = { codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
+  dsh_receipt?: 'normal'|'silent'; receipt_revision?: number };
 let defaultsDraft: DefaultsDraft = {};
 
 function emptyModelExecutors(): Executor[] {
@@ -3755,6 +3854,18 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
+  const transport = document.getElementById('defaults-transport');
+  if (transport) transport.hidden = !g?.codex_transport;
+  for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-codex-transport]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.codexTransport === (defaultsDraft.codex_transport ?? g?.codex_transport)));
+    btn.disabled = choiceBusy;
+  }
+  const section = document.getElementById('defaults-receipts');
+  if (section) section.hidden = !g?.dsh_receipt;
+  for(const b of dialog.querySelectorAll<HTMLButtonElement>('[data-default-receipt]')){
+    b.setAttribute('aria-pressed',String(b.dataset.defaultReceipt===(defaultsDraft.dsh_receipt??g?.dsh_receipt)));
+    b.disabled=choiceBusy;
+  }
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-default-exec]')) {
     const val = btn.dataset.defaultExec!;
     btn.setAttribute('aria-pressed', String(val === curExec));
@@ -3803,6 +3914,19 @@ function wireDefaultsDialog(): void {
   };
   dialog.addEventListener('click', event => {
     const target = event.target as Element;
+    const transportBtn = target.closest<HTMLButtonElement>('[data-codex-transport]');
+    if (transportBtn && !transportBtn.disabled) {
+      defaultsDraft.codex_transport = transportBtn.dataset.codexTransport as CodexTransport;
+      syncDefaultsDialog();
+      return;
+    }
+    const receiptBtn = target.closest<HTMLButtonElement>('[data-default-receipt]');
+    if(receiptBtn && !receiptBtn.disabled){
+      defaultsDraft.dsh_receipt=receiptBtn.dataset.defaultReceipt as 'normal'|'silent';
+      defaultsDraft.receipt_revision ??= state.global_defaults?.receipt_revision;
+      syncDefaultsDialog();
+      return;
+    }
     const execBtn = target.closest<HTMLButtonElement>('[data-default-exec]');
     if (execBtn && !execBtn.disabled) {
       defaultsDraft.default_executor = execBtn.dataset.defaultExec as 'ask' | Executor;
@@ -3839,6 +3963,12 @@ function wireDefaultsDialog(): void {
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
       const globalChanges: Record<string, unknown> = {};
+      // Re-selecting the current environment value explicitly persists it across upgrades.
+      if (defaultsDraft.codex_transport) globalChanges.codex_transport = defaultsDraft.codex_transport;
+      if(defaultsDraft.dsh_receipt && defaultsDraft.dsh_receipt!==g?.dsh_receipt){
+        globalChanges.dsh_receipt=defaultsDraft.dsh_receipt;
+        globalChanges.receipt_revision=defaultsDraft.receipt_revision;
+      }
       if (defaultsDraft.default_executor && defaultsDraft.default_executor !== savedExec) {
         globalChanges.default_executor = defaultsDraft.default_executor;
       }
@@ -3945,6 +4075,7 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
+const receiptDrafts = new Map<string,string>();
 const steerNotices = new Map<string, string>();
 
 function canSteer(turn?: Turn): boolean {
@@ -3959,6 +4090,12 @@ function syncReply(form: HTMLFormElement): void {
   const draft = replyDrafts.get(parent);
   const input = form.querySelector('textarea')!;
   const text = draft?.text || '';
+  const choice=form.querySelector<HTMLSelectElement>('[data-receipt]');
+  if(choice){
+    choice.disabled=!!draft?.sending;
+    choice.value=receiptDrafts.get(parent)||'';
+    choice.onchange=()=>{receiptDrafts.set(parent,choice.value)};
+  }
   const drawer = form.closest<HTMLDetailsElement>('.reply-drawer');
   if (drawer) {
     drawer.querySelector('summary small')!.textContent = text ? tr("草稿") : '';
@@ -4045,12 +4182,23 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
     } else {
       if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
-      const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:args});
+      const policy=form.querySelector<HTMLSelectElement>('[data-receipt]')?.value;
+      if(policy){
+        const {conversation_id,origin,...fields}=args;
+        const grant=await app.callServerTool({name:'control_dsh_watch',arguments:{
+          conversation_id,watch_id:'',watch_revision:0,action:'override',data:{...fields,receipt_policy:policy}
+        }},{timeout:260000});
+        if(grant.isError || !(grant.structuredContent as any)?.confirmed || conversation_id!==state.conversation_id) {
+          throw Error(language==='en'?'Receipt confirmation cancelled.':'本次回执设置未确认。');
+        }
+      }
+      const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:policy?{...args,receipt_policy:policy}:args});
       result = response.structuredContent as ReplyResult;
       if (response.isError) throw Error(result?.error || tr("发送失败，请重试"));
     }
     if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || tr("未收到匹配的派单回执，请重试"));
     replyDrafts.delete(parent);
+    receiptDrafts.delete(parent);
     if (hostConversation && hostConversation !== args.conversation_id) return;
     turn.can_continue = false;
     pinnedTarget = {dispatchId:args.dispatch_id};
@@ -4078,6 +4226,7 @@ function wireFollowupHint() {
   const tip = document.getElementById('followup-tip');
   if (!bar || !button || !tip) return;
   let pinned = false;
+  const shortcut = document.getElementById('inspection-shortcut')!;
   const position = () => {
     if (tip.hidden) return;
     const anchor = button.getBoundingClientRect();
@@ -4090,6 +4239,8 @@ function wireFollowupHint() {
   window.addEventListener('resize', position);
   const show = (visible: boolean) => {
     if (visible) {
+      shortcut.hidden = !pinned || !!document.getElementById('inspection-entry')?.hidden;
+      tip.setAttribute('role',shortcut.hidden?'tooltip':'group');
       tip.hidden = false;
       tip.showPopover();
       position();
@@ -4102,7 +4253,10 @@ function wireFollowupHint() {
   };
   button.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(true); });
   button.addEventListener('focus', () => show(true));
-  button.addEventListener('blur', () => show(false));
+  button.addEventListener('blur', e => {if(e.relatedTarget!==shortcut)show(false)});
+  shortcut.addEventListener('pointerdown',e=>e.preventDefault());
+  shortcut.addEventListener('blur',()=>show(false));
+  shortcut.onclick=()=>{show(false);openInspection(state.dsh_inspection?.watch?1:0,'',button)};
   button.addEventListener('click', () => { pinned = !pinned; show(pinned); });
   bar.addEventListener('pointerleave', () => {
     if (!pinned && !button.matches(':focus-visible')) show(false);
@@ -4269,7 +4423,9 @@ function wireControls(): void {
       dispatch_id:source.dispatch_id!,
       conversation_id:source.conversation_id!,
     };
-    return {...scope, row:sid, session_id:session.session_id, dispatch_id:did, title:taskTitle(session), stop, native};
+    const watchTarget=app && !scope.all_history && turn?.conversation_id===scope.conversation_id &&
+      (!hostConversation || hostConversation===scope.conversation_id) ? turn?.dispatch_id : undefined;
+    return {...scope, row:sid, session_id:session.session_id, dispatch_id:did, title:taskTitle(session), stop, native,watchTarget};
   }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
     const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
     let result: DeleteReply | undefined;
@@ -4290,7 +4446,8 @@ function wireControls(): void {
     lastFingerprint = '';
     render();
     void pollNow();
-  }, requestStop, sessionActions?.copySession, app ? sessionActions?.exportSession : undefined);
+  }, requestStop, sessionActions?.copySession, app ? sessionActions?.exportSession : undefined,
+    (id,button)=>openInspection(1,id,button));
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
@@ -4459,26 +4616,7 @@ function wireControls(): void {
   syncHistoryScopes();
   for (const scope of scopes) {
     scope.disabled = isWebMode;
-    scope.onchange = () => {
-      if (choiceBusy) { syncHistoryScopes(); return; }
-      if (scope.value === 'current' && !hostConversation) {
-        // An overview can auto-select a task without ever calling selectSession.
-        // Never infer a standalone run's owner from the most recent chat.
-        const selected = state.sessions?.find(s => rowKey(s) === selectedKey);
-        const owner = state.pending_choice ? state.conversation_id :
-          selected ? selected.conversation_id : (viewedConversation ?? state.conversation_id);
-        if (!owner) {
-          syncHistoryScopes();
-          releasePanel?.showHint(tr("请先选择属于反重力对话的任务。"));
-          return;
-        }
-        historyConversation = owner;
-      } else historyConversation = '';
-      allHistory = scope.value === 'all';
-      syncHistoryScopes();
-      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      void pollNow();
-    };
+    scope.onchange = () => setHistoryScope(scope.value === 'all');
   }
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {
