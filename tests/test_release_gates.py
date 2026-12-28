@@ -82,7 +82,8 @@ class ReleaseGates(unittest.TestCase):
     def test_runtime_inventory_and_verify_fail_closed(self):
         c = self.fixture(upgrades.RecoveryTests)
         c.reinstall()
-        for name in ("dispatch_worker.py", "monitor_source.py", "ui/app.html", "scripts/dsh-steer.mjs"):
+        for name in ("dispatch_worker.py", "monitor_source.py", "ui/app.html", "scripts/dsh-steer.mjs",
+                     "dispatch_notices.py", "scripts/dsh-dispatch.mjs", "terminal_events.py", "mcp_input.py"):
             with self.subTest(name=name):
                 p = c.target / name
                 before = p.read_bytes()
@@ -94,6 +95,20 @@ class ReleaseGates(unittest.TestCase):
                 p.write_bytes(before)
                 self.assertTrue(manager.runtime_state()["reload_required"])
         self.assertFalse(updates.MonitorUpdates(c.target).runtime_state()["reload_required"])
+
+    def test_2812_rollback_only_requires_reload_in_retained_candidate(self):
+        c = self.fixture(upgrades.RecoveryTests)
+        c.reinstall()
+        loaded = updates.MonitorUpdates(c.target)
+        manifest = c.target / "plugin.json"
+        info = json.loads(manifest.read_bytes())
+        info["version"] = "2.8.12"
+        manifest.write_text(json.dumps(info),encoding="utf8")
+        for rel in ("dispatch_notices.py","terminal_events.py","scripts/dsh-dispatch.mjs","mcp_input.py"):
+            (c.target/rel).unlink()
+        after = loaded.runtime_state()
+        self.assertTrue(after["reload_required"])
+        self.assertNotIn("runtime_error", after)
 
     @unittest.skipUnless(os.name == "nt", "Windows filename semantics")
     def test_uppercase_disk_extensions_are_hashed(self):
@@ -335,7 +350,8 @@ class ReleaseGates(unittest.TestCase):
             dispatch_worker.save(row, json.loads(row["trace"]), "completed")
         run.assert_not_called()
         with routing.connection() as db:
-            self.assertEqual(tuple(db.execute("SELECT status,context_action FROM jobs").fetchone()), ("aborted",None))
+            # An actual completion wins a late stop, but must not run queued work.
+            self.assertEqual(tuple(db.execute("SELECT status,context_action FROM jobs").fetchone()), ("completed",None))
 
     @unittest.skipUnless(shutil.which("node"), "requires Node")
     def test_steers_delivered_in_order_with_case_distinct_ids(self):
@@ -373,7 +389,7 @@ stop();console.log(JSON.stringify(seen));"""
             self.assertRegex("mcp_"+owner+"_"+tool,pattern)
             args = dict(ServerName=owner,ToolName=tool,Arguments='{"conversation_id":"stale"}')
             result = bind(dict(conversationId="room", toolCall=dict(name="call_mcp_tool",args=args)))
-            self.assertEqual(json.loads(result["overwrite"]["Arguments"])["conversation_id"], "room")
+            self.assertEqual(result["overwrite"]["Arguments"]["conversation_id"], "room")
 
     def test_paging_is_not_a_mutation(self):
         c = self.fixture(continuations.ContinueTests)
@@ -441,6 +457,10 @@ stop();console.log(JSON.stringify(seen));"""
         routing.mark_reply_delivered("r")
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET status='completed' WHERE id='first'")
+        event_followup.process_owner(c.owner, {c.owner:0}, str(c.agentapi), c.journal)
+        self.assertFalse(c.journal_entries())  # Superseded question retired, completion window open.
+        with routing.connection(True) as db:
+            db.execute("UPDATE event_terminals SET ready=ready-11000")
         event_followup.process_owner(c.owner, {c.owner:0}, str(c.agentapi), c.journal)
         rows = c.journal_entries()
         self.assertEqual(len(rows),1)

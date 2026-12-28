@@ -365,7 +365,11 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue(response["reload_required"])
         self.assertEqual(response["installed_version"], version)
         self.assertEqual(response["upgrade_notice"]["from_version"], "1.1.2")
-        self.assertEqual(json.loads((self.target / "mcp_config.json").read_text()), self.config)
+        saved = json.loads((self.target / "mcp_config.json").read_text())
+        tools = saved["mcpServers"]["monitor"].pop("tools")
+        self.assertTrue(tools["open_codex_monitor"]["eager"])
+        self.assertTrue(tools["continue_monitor_dispatch"]["eager"])
+        self.assertEqual(saved, self.config)
         self.assertEqual((self.target / "workspace-names.json").read_bytes(), policy)
         for name in ("cli_updates.py", "executables.py", "ui/app.html", "skills/monitor-dispatch/SKILL.md"):
             self.assertEqual((self.target / name).read_bytes(), (ROOT / "plugin" / name).read_bytes(), name)

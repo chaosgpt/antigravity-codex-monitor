@@ -479,22 +479,36 @@ class DispatchTests(unittest.TestCase):
 
     def test_monitor_hook_binds_direct_and_wrapped_calls(self):
         import runpy
+        from mcp.types import CallToolRequestParams
         bind = runpy.run_path(str(PLUGIN / 'scripts/conversation.py'))['bind']
         hook = json.loads((PLUGIN / 'hooks.json').read_text())['monitor-conversation']['PreToolUse'][0]
-        for tool in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status', 'continue_monitor_dispatch'):
+        for tool in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status', 'continue_monitor_dispatch',
+                     'steer_monitor_dispatch', 'cancel_monitor_dispatch', 'reply_to_monitor_question',
+                     'list_codex_models', 'list_dsh_models', 'list_dsh_workspaces', 'manage_dsh_workspace'):
             direct = 'mcp_antigravity-codex-monitor_monitor_' + tool
             self.assertIsNotNone(re.search(hook['matcher'], direct))
             event = dict(conversationId='chat-a', toolCall=dict(name=direct, args={}))
             self.assertEqual(bind(event)['overwrite'], {'conversation_id': 'chat-a'})
             self.assertIsNotNone(re.search(hook['matcher'], 'call_mcp_tool'))
             for encoded in (True, False):
-                params = dict(dispatch_id='job', prompt='只读测试', conversation_id='stale')
-                args = dict(ServerName='antigravity-codex-monitor_monitor', ToolName=tool, Arguments=params)
-                if encoded:
-                    args = {key: json.dumps(value, ensure_ascii=False) for key, value in args.items()}
-                event['toolCall'] = dict(name='call_mcp_tool', args=args)
-                result = bind(event)['overwrite']['Arguments']
-                self.assertEqual(json.loads(result) if encoded else result, dict(params, conversation_id='chat-a'))
+                for owner in ('stale', 'chat-a', None):
+                    params = dict(dispatch_id='job', prompt='只读测试\n🎨', answers={'q':['a']})
+                    if owner:
+                        params['conversation_id'] = owner
+                    args = dict(ServerName='antigravity-codex-monitor_monitor', ToolName=tool, Arguments=params)
+                    if encoded:
+                        args = {key: json.dumps(value, ensure_ascii=False) for key, value in args.items()}
+                    event['toolCall'] = dict(name='call_mcp_tool', args=args)
+                    result = bind(event)
+                    self.assertEqual(result['decision'], 'allow')
+                    effective = {**args, **result.get('overwrite', {})}['Arguments']
+                    call = CallToolRequestParams(name=tool, arguments=effective)
+                    self.assertEqual(call.arguments, dict(params, conversation_id='chat-a'))
+                args['Arguments'] = json.dumps(json.dumps(params))
+                self.assertEqual(bind(event)['overwrite']['Arguments'], dict(params, conversation_id='chat-a'))
+                for invalid in (None, 'null', '[]', 1, '{', json.dumps('"{}"')):
+                    args['Arguments'] = invalid
+                    self.assertEqual(bind(event)['decision'], 'deny')
                 args['ServerName'] = 'other-monitor'
                 self.assertEqual(bind(event), {'decision': 'allow'})
 

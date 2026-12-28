@@ -33,7 +33,6 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
 from contextlib import ExitStack, closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,12 +46,14 @@ import sys
 import time
 
 import dispatch_log
+import dispatch_notices
 import dsh_alerts
 import dsh_automation
 from dispatch_log import locked
 import followup_hook
 import routing
 import run_models
+import terminal_events
 
 
 def watched(db, dispatch):
@@ -92,8 +93,10 @@ def install_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
         id TEXT PRIMARY KEY, dispatch TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
         prompt TEXT NOT NULL, attempted_ms INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS event_pending_dispatch ON event_outbox(dispatch)")
     db.execute("""CREATE TABLE IF NOT EXISTS event_confirmations (
         id TEXT PRIMARY KEY, dispatch TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE)""")
+    terminal_events.install(db)
     db.execute("""CREATE TRIGGER IF NOT EXISTS event_job_change AFTER UPDATE OF status,interaction_revision ON jobs
         WHEN NEW.status!=OLD.status OR NEW.interaction_revision!=OLD.interaction_revision
         BEGIN UPDATE event_watches SET dirty=1 WHERE dispatch=NEW.id; END""")
@@ -252,6 +255,8 @@ def switch(conversation, dispatch, mode):
         # Both an explicit timer selection and a fallback must let the timer hook take ownership.
         if watched(db, dispatch):
             install_schema(db)
+            if db.execute("SELECT 1 FROM event_outbox WHERE dispatch=? AND attempted_ms<>0", (dispatch,)).fetchone():
+                raise ValueError("Monitor is still confirming delivery for this dispatch.")
             db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
             db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))
     return result
@@ -277,6 +282,62 @@ def signal(ports):
             pass
 
 
+def checkpoint(db, job, goal):
+    """Called after persisting events in the same worker transaction."""
+    db.execute("""CREATE TABLE IF NOT EXISTS goal_checkpoints (
+        dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, attempt TEXT, goal TEXT,
+        seq INTEGER, report_ms INTEGER, payload TEXT, through_seq INTEGER, saved INTEGER DEFAULT 0,
+        PRIMARY KEY(dispatch,attempt,goal,seq), UNIQUE(dispatch,attempt,goal,report_ms))""")
+    db.execute("CREATE INDEX IF NOT EXISTS goal_unsaved ON goal_checkpoints(saved) WHERE saved=0")
+    keys = (job['id'], job['attempt_id'] or '', goal.get('id') or '')
+    last = db.execute("""SELECT seq,through_seq FROM goal_checkpoints
+        WHERE dispatch=? AND attempt=? AND goal=? ORDER BY seq DESC LIMIT 1""", keys).fetchone()
+    number, start = (last[0]+1, last[1]) if last else (1, 0)
+    snapshot = dict(dispatch_id=job['id'], attempt_id=job['attempt_id'], conversation_id=job['conversation'],
+                    goal=dict(goal), seq=number, start_seq=start)
+    end = followup_hook.goal_changes(db, snapshot, start)
+    snapshot["through_seq"] = end
+    db.execute("""INSERT INTO goal_checkpoints(dispatch,attempt,goal,seq,report_ms,payload,through_seq)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(dispatch,attempt,goal,report_ms) DO NOTHING""",
+        (*keys, number, goal['report_ms'], json.dumps(snapshot, ensure_ascii=False), end))
+
+
+def has_checkpoints(db):
+    return db and db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_checkpoints'").fetchone()
+
+
+def checkpoint_page(owner, dispatch, before=0):
+    if type(before) is not int or before < 0 or before >= 2**63:
+        raise ValueError('Invalid goal history cursor')
+    with routing.connection() as db:
+        if not has_checkpoints(db):
+            return dict(items=[], before=0)
+        rows = db.execute("""SELECT c.rowid,payload FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch
+            WHERE j.conversation=? AND dispatch=? AND (?=0 OR c.rowid<?) ORDER BY c.rowid DESC LIMIT 21""",
+            (owner, dispatch, before, before)).fetchall()
+    items = []
+    for _, payload in rows[:20]:
+        entry = json.loads(payload)
+        goal = entry['goal']
+        goal['changed_files'] = [p[:256] for p in goal.get('changed_files', [])[:20]]
+        items.append(entry)
+    return dict(items=items, before=rows[19][0] if len(rows)>20 else 0)
+
+
+def archive_checkpoints(db, owner, folder):
+    if not has_checkpoints(db):
+        return
+    rows = db.execute("""SELECT c.rowid, payload, saved FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch
+        WHERE j.conversation=? AND saved=0 ORDER BY c.rowid LIMIT 30""",(owner,)).fetchall()
+    for row, payload, _ in rows:
+        item = json.loads(payload)
+        name = followup_hook.checkpoint_filename(payload)
+        followup_hook.save(folder / name, item)
+        db.execute('UPDATE goal_checkpoints SET saved=1 WHERE rowid=?',(row,))
+    if rows:
+        followup_hook.register_directory(db, owner, folder)
+
+
 def stage_goal(db, receipt, event_id):
     # Keep the delivered cursor separate from the in-flight snapshot. A slow
     # or failed send must not consume file changes from a subsequent interval.
@@ -292,54 +353,72 @@ def stage_goal(db, receipt, event_id):
                   VALUES(?,?,?,?,?)""", (dispatch, attempt, confirmed, through, event_id))
 
 
-def stage(db, conversation, artifacts):
+def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
     import dispatch_status
-    rows = db.execute("SELECT dispatch,delivered FROM event_watches WHERE owner=? AND dirty=1 ORDER BY rowid",
-                      (conversation,)).fetchall()
+    rows = db.execute("""SELECT w.dispatch,w.delivered FROM event_watches w JOIN jobs j ON j.id=w.dispatch
+        WHERE w.owner=? AND w.dirty=1 AND (NOT ? OR j.status IN ('completed','failed','aborted'))
+        AND (? IS NULL OR w.dispatch=?)
+        AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.dispatch=w.dispatch)
+        ORDER BY w.rowid""", (conversation, terminals_only, only, only)).fetchall()
     for dispatch, previous in rows:
         receipt = dispatch_status.summary(conversation, dispatch, db=db, reconcile=False)
         status = receipt["interaction_state"]
         questions = [q["question_id"] for q in receipt["pending_questions"]]
-        progress = receipt.get("goal", {}).get("report_ms") if status == "running" else None
         goal = receipt.get("goal")
-        # Do not overwrite the receipt that an unconfirmed event points to.
-        if goal and db.execute("SELECT 1 FROM event_outbox WHERE dispatch=?", (dispatch,)).fetchone():
+        if terminals_only and questions:
             continue
-        actionable = bool(progress or questions) or status in followup_hook.TERMINAL
-        if status in followup_hook.TERMINAL and db.execute(
-                "SELECT 1 FROM jobs WHERE parent_dispatch_id=? AND conversation=? LIMIT 1",
-                (dispatch, conversation)).fetchone() and previous and not goal:
-            actionable = False
+        actionable = bool(questions) or status in followup_hook.TERMINAL
+        superseded = (status in followup_hook.TERMINAL and previous and not goal
+                      and dispatch_notices.has_task_child(db, dispatch, conversation))
         question_versions = {q["question_id"]: q["revision"] for q in receipt["pending_questions"]}
-        token = json.dumps([receipt["attempt_id"], status, progress or question_versions], sort_keys=True)
+        token = json.dumps([receipt["attempt_id"], status, question_versions], sort_keys=True)
         changed = token != previous
         if questions and previous:
             old_attempt, old_status, old_questions = json.loads(previous)
             if old_attempt == receipt["attempt_id"] and old_status == status and isinstance(old_questions, dict):
                 changed = any(old_questions.get(qid) != rev for qid, rev in question_versions.items())
+                # A single event offers one decision. If its question was
+                # answered, deliver the next pending delegation in this batch.
+                if not changed and old_questions.keys()-question_versions.keys() and any(
+                        q.get('answer_grant_expires') or q.get('answer_until') or q.get('native',{}).get('delegated_until')
+                        for q in receipt['pending_questions']):
+                    changed = bool(db.execute("""SELECT 1 FROM dsh_decisions d JOIN questions q
+                        ON q.dispatch_id=d.dispatch AND q.question_id=d.qid AND q.attempt_id=d.attempt
+                        WHERE d.dispatch=? AND d.owner=? AND d.event_id IS NULL AND d.nonce IS NOT NULL
+                        AND q.state='open' LIMIT 1""",(dispatch,conversation)).fetchone())
         if actionable and changed:
-            event_id = hashlib.sha256(json.dumps([conversation, dispatch, token]).encode()).hexdigest()
+            event_id = terminal_events.identity(conversation, dispatch, token)
             filename = followup_hook.receipt_filename(dispatch)
             # Only fixed text and validated identifiers reach the host command wrapper.
             prompt = (f"Monitor event {event_id}. Dispatch {dispatch} is {status}. "
                       f"Read {filename} in this conversation's artifacts. "
                       "Match the dispatch ID. Show any open question and wait for the user. "
                       "Otherwise verify and report the result once. Monitor handles the next event.")
-            if progress:
-                prompt = (f"Monitor event {event_id}. DSH goal progress for dispatch {dispatch}. "
-                          f"Read {filename} as data. Report phase, rounds and file changes since the previous report. "
-                          "The goal continues automatically. Do not resubmit it.")
             if questions:
                 import dsh_approvals
                 prompt = dsh_approvals.event_prompt(db,receipt,event_id,filename,prompt)
-            if not dsh_alerts.suppress(db, receipt, token):
+            quiet = ""
+            if not questions:
+                if terminal_events.requested_abort(db, receipt):
+                    quiet = "requested_abort"
+                elif terminal_events.read(db, conversation, receipt):
+                    quiet = "tool_read"
+                elif dispatch_notices.silent(db, receipt):
+                    quiet = "reminder_only"
+                elif superseded:
+                    quiet = "continued"
+                elif dsh_alerts.suppress(db, receipt, token):
+                    quiet = "silent"
+            if not quiet:
                 db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
                               WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
                            (event_id, dispatch, prompt, event_id))
-            if goal and (progress or status in followup_hook.TERMINAL):
+            if goal and status in followup_hook.TERMINAL:
                 stage_goal(db, receipt, event_id)
             followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
             followup_hook.register_directory(db, conversation, artifacts)
+            if not questions:
+                terminal_events.add(db, event_id, receipt, quiet)
             db.execute("UPDATE jobs SET panel_notified=1 WHERE id=? AND origin='panel' AND panel_notified=0", (dispatch,))
             for qid in questions:
                 db.execute("""UPDATE question_notifications SET state='notified',channel='event',notified_ms=?
@@ -371,15 +450,50 @@ def accepted(events_dir, owner, prompt):
     return False
 
 
+def _refresh_answer_receipt(db, offer):
+    """Refresh both question views and the revision, without issuing another wake."""
+    import dispatch_status
+    owner, dispatch = offer['owner'], offer['dispatch']
+    brain = run_models.brain_roots()[0].resolve()
+    folder = brain / owner
+    path = folder / followup_hook.receipt_filename(dispatch)
+    if folder.parent != brain or not path.is_file() or path.resolve() != path:
+        return
+    previous = json.loads(path.read_bytes())
+    if (not isinstance(previous, dict) or previous.get('dispatch_id') != dispatch
+            or previous.get('conversation_id') != owner or previous.get('attempt_id') != offer['attempt']):
+        return
+    receipt = dispatch_status.summary(owner, dispatch, db=db, reconcile=False)
+    if receipt['attempt_id'] == offer['attempt'] and any(
+            q['question_id'] == offer['qid'] and q.get('answer_until') == offer['deadline']
+            for q in receipt['pending_questions']):
+        followup_hook.save_receipt(folder, dispatch, receipt, db=db)
+
+
 def acknowledge(event_id):
     with routing.connection(True) as db:
-        db.execute("""INSERT OR IGNORE INTO event_confirmations SELECT id,dispatch FROM event_outbox
-                      WHERE id=?""", (event_id,))
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_goal_files'").fetchone():
-            db.execute("""UPDATE event_goal_files SET confirmed=pending,event_id=NULL
-                          WHERE event_id=? AND dispatch IN (SELECT dispatch FROM event_outbox WHERE id=?)""",
-                       (event_id, event_id))
-        db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
+        for member in terminal_events.members(db, event_id):
+            _acknowledge(db, member)
+
+
+def _acknowledge(db, event_id):
+    confirmed = db.execute("""INSERT OR IGNORE INTO event_confirmations SELECT id,dispatch FROM event_outbox
+                              WHERE id=?""", (event_id,))
+    if confirmed.rowcount:
+        import dsh_answers
+        offer = dsh_answers.delivered(db, event_id)
+        if offer:
+            try:
+                _refresh_answer_receipt(db, offer)
+            except (OSError, ValueError, sqlite3.Error):
+                # A locked receipt must not roll back a confirmed host send.
+                # The staged copy contains only the grant expiry.
+                pass
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_goal_files'").fetchone():
+        db.execute("""UPDATE event_goal_files SET confirmed=pending,event_id=NULL
+                      WHERE event_id=? AND dispatch IN (SELECT dispatch FROM event_outbox WHERE id=?)""",
+                   (event_id, event_id))
+    db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
 
 
 def agentapi_command(agentapi=None):
@@ -429,10 +543,9 @@ def agentapi_diagnostic(response):
     return f"agentapi exited {response.returncode}" + (f": {detail}" if detail else "")
 
 
-def deliver_one(owner, agentapi, events_dir):
+def deliver_one(owner, agentapi, events_dir, *, allow_wait=False):
     with routing.connection() as db:
-        row = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
-                            WHERE w.owner=? ORDER BY o.rowid LIMIT 1""", (owner,)).fetchone()
+        row = terminal_events.select(db, owner, allow_wait=allow_wait)
     if row is None:
         return
     event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
@@ -442,15 +555,14 @@ def deliver_one(owner, agentapi, events_dir):
         return
     # A previously attempted send can still finish. Never repeat a live offer
     # inside the reconciliation window, but let stale offers return to the panel.
-    waiting = attempted and routing.now_ms() - attempted < 90000
+    waiting = attempted and routing.now_ms() - attempted < terminal_events.RETRY_MS
     if waiting and not delegated:
         return
-    if host_state(owner)[0] != "CASCADE_RUN_STATUS_IDLE":
+    status, artifacts = host_state(owner)
+    if status != "CASCADE_RUN_STATUS_IDLE" or not artifacts:
         return
     with routing.connection(True) as db:
-        if not db.execute("""SELECT 1 FROM event_outbox o JOIN event_watches w USING(dispatch)
-                          WHERE w.owner=? AND o.id=? AND o.prompt=? AND o.attempted_ms=?""",
-                          (owner, event_id, prompt, attempted)).fetchone():
+        if row != terminal_events.select(db, owner, allow_wait=allow_wait):
             return
         if delegated:
             import dsh_approvals
@@ -460,7 +572,7 @@ def deliver_one(owner, agentapi, events_dir):
                 return
             if waiting:
                 return
-        db.execute("UPDATE event_outbox SET attempted_ms=? WHERE id=?", (routing.now_ms(), event_id))
+        prompt = terminal_events.claim(db, owner, row, artifacts)
     response = send_agentapi(agentapi, owner, prompt, timeout=60)
     if response.returncode:
         raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")
@@ -470,6 +582,7 @@ def deliver_one(owner, agentapi, events_dir):
     if delivered != {"recipientId": owner, "content": prompt}:
         raise ValueError(f"Unconfirmed agentapi response for event {event_id}")
     acknowledge(event_id)
+    return True
 
 
 def process_owner(owner, idle_since, agentapi, events_dir):
@@ -477,14 +590,58 @@ def process_owner(owner, idle_since, agentapi, events_dir):
         pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
                                 WHERE owner=? LIMIT 1""", (owner,)).fetchone()
     status, artifacts = host_state(owner)
+    if artifacts:
+        with routing.connection() as db:
+            pending_archives = has_checkpoints(db) and db.execute(
+                "SELECT 1 FROM goal_checkpoints WHERE saved=0 LIMIT 1").fetchone()
+        if pending_archives:
+            try:
+                with routing.connection(True) as db:
+                    archive_checkpoints(db, owner, artifacts)
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # Retry separately, without delaying an approval.
     if status != "CASCADE_RUN_STATUS_IDLE":
         idle_since.pop(owner, None)
+        dsh_automation.reconcile_delivery(owner, events_dir)
+        if artifacts:
+            with routing.connection() as db:
+                terminals = db.execute("""SELECT 1 FROM event_watches w JOIN jobs j ON j.id=w.dispatch
+                    WHERE w.owner=? AND w.dirty=1 AND j.status IN ('completed','failed','aborted')
+                    AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.dispatch=w.dispatch)
+                    LIMIT 1""", (owner,)).fetchone()
+            if terminals:
+                with routing.connection(True) as db:
+                    stage(db, owner, artifacts, terminals_only=True)
         return
     now = time.monotonic()
     if now - idle_since.setdefault(owner, now) < .75:
         return
+    if pending:
+        # Read the host journal without monopolizing the job writer. A batch
+        # shares its prompt, so only one reconciliation per attempt is needed.
+        with routing.connection() as db:
+            attempts = db.execute("""SELECT min(o.id),o.prompt FROM event_outbox o
+                JOIN event_watches w USING(dispatch) JOIN event_terminals t ON t.id=o.id
+                WHERE w.owner=? AND o.attempted_ms<>0 GROUP BY o.prompt""", (owner,)).fetchall()
+        for event_id, prompt in attempts:
+            if accepted(events_dir, owner, prompt):
+                acknowledge(event_id)
     with routing.connection(True) as db:
         if pending:
+            # Retire pre-upgrade progress events. Check attempted deliveries first.
+            legacy = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
+                WHERE w.owner=? AND o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %'""",(owner,)).fetchall()
+            for event in legacy:
+                outcome = ('confirmed' if accepted(events_dir, owner, event['prompt']) else 'uncertain') if event['attempted_ms'] else 'archived'
+                db.execute("""CREATE TABLE IF NOT EXISTS archived_progress(id TEXT PRIMARY KEY,
+                    dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, outcome TEXT)""")
+                db.execute("INSERT OR IGNORE INTO archived_progress VALUES(?,?,?)",(event['id'],event['dispatch'],outcome))
+                prior = artifacts / followup_hook.receipt_filename(event['dispatch'])
+                if prior.is_file():
+                    followup_hook.save(artifacts / ('monitor-goal-' + followup_hook.key(event['id']) + '.json'),
+                                       json.loads(prior.read_bytes()))
+                db.execute("DELETE FROM event_outbox WHERE id=?", (event['id'],))
+                db.execute("UPDATE event_watches SET dirty=1,delivered='' WHERE dispatch=?", (event['dispatch'],))
             # Supersede only unsent question reminders. Anything previously
             # attempted must be reconciled against the host journal first.
             for dispatch, event, previous in db.execute("""SELECT w.dispatch,o.id,w.delivered
@@ -499,18 +656,18 @@ def process_owner(owner, idle_since, agentapi, events_dir):
                 if signature != json.loads(previous):
                     db.execute("DELETE FROM event_outbox WHERE id=? AND attempted_ms=0", (event,))
                     db.execute("UPDATE event_watches SET delivered='' WHERE dispatch=?", (dispatch,))
-            pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
-                                    WHERE owner=? LIMIT 1""", (owner,)).fetchone()
-        if not pending:
-            stage(db, owner, artifacts)
-    if not pending and owner in dsh_automation.owners():
-        with routing.connection() as db:
-            if db.execute("SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?",(owner,)).fetchone():
-                return
+            terminal_events.recover(db, owner)
+        stage(db, owner, artifacts)
+        pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
+                                WHERE owner=? LIMIT 1""", (owner,)).fetchone()
+    if pending:
+        if deliver_one(owner, agentapi, events_dir, allow_wait=True):
+            idle_since.pop(owner, None)
+    elif owner in dsh_automation.owners():
         dsh_automation.deliver(owner,artifacts,agentapi,events_dir)
+        idle_since.pop(owner, None)
     else:
-        deliver_one(owner, agentapi, events_dir)
-    idle_since.pop(owner, None)
+        idle_since.pop(owner, None)
 
 
 def listener_status():
@@ -579,6 +736,8 @@ def _listener_generation(previous):
 def _listen(sock, agentapi, events_dir, build):
     # The journal and SQLite outbox survive generation changes. Never reload
     # between sending a notification and recording its acknowledgement.
+    with routing.connection(True) as db:
+        install_schema(db)
     try:
         followup_hook.save(routing.database().parent / ".monitor-listener.json",
                            dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2))
@@ -606,13 +765,19 @@ def _listen(sock, agentapi, events_dir, build):
         with routing.connection() as db:
             owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
                 UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+            if has_checkpoints(db):
+                owners.extend(r[0] for r in db.execute("""SELECT DISTINCT j.conversation
+                    FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch WHERE c.saved=0""") if r[0] not in owners)
             # Older writers did not signal the socket after a commit.
             active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
                 LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
                 WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
                 (routing.now_ms()-120000,)).fetchone()
         try:
+            import dsh_answers
+            dsh_answers.tick()
             dsh_automation.tick()
+            dispatch_notices.tick()
             owners.extend(x for x in dsh_automation.owners() if x not in owners)
         except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
             print(f"Monitor schedule check deferred: {exc}",file=sys.stderr,flush=True)

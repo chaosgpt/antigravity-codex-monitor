@@ -191,7 +191,11 @@ def _plan(owner, cwd, draft):
         path = Path(selected["path"])
     elif choice in ("project", "new"):
         path = roots[0] if choice == "project" else Path(str(draft.get("folder") or ""))
-        selected = next((w for w in workspaces if Path(w["path"]).resolve() == path.resolve()), None)
+        resolved = path.resolve()
+        matches = [w for w in workspaces if Path(w["path"]).resolve() == resolved]
+        if len(matches) > 1:
+            raise ValueError("Multiple DSH workspaces use this directory. Select one under existing workspaces.")
+        selected = matches[0] if matches else None
         if choice == "new" and selected:
             # A previous registry create can outlive the local transaction.
             # Only offer to reuse that exact workspace, with a *new* preview.
@@ -229,7 +233,7 @@ def _plan(owner, cwd, draft):
             directory = Path(row["cwd"])
             try:
                 if not directory.is_dir() or (
-                        directory.is_relative_to(ws.scratch_root() / "worktrees") and
+                        ws.checkout_parent(directory) and
                         (not row["source"] or
                          dsh_options.source_project(row["conversation"], directory, None) != Path(row["source"]))):
                     # Old sessions may predate identity bindings. A directory

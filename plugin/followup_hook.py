@@ -86,6 +86,10 @@ def receipt_filename(dispatch):
     return "monitor-result-" + key(dispatch) + ".json"
 
 
+def checkpoint_filename(payload):
+    return "monitor-goal-" + hashlib.sha256(payload.encode()).hexdigest() + ".json"
+
+
 def full_message_filename(dispatch):
     return "monitor-result-" + key(dispatch) + "-full.md"
 
@@ -143,6 +147,7 @@ def remove_receipts(db, group):
         if IDENTITY.fullmatch(entry.owner) and IDENTITY.fullmatch(dispatch):
             by_owner.setdefault(entry.owner, []).append(dispatch)
     indexed = has_directory_index(db)
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for owner, dispatches in by_owner.items():
         directories = {root.resolve() / owner for root in roots}
         if indexed:
@@ -151,6 +156,20 @@ def remove_receipts(db, group):
         for directory in directories:
             if not directory.is_absolute() or directory.name != owner or directory.resolve() != directory:
                 continue
+            for dispatch in dispatches:
+                if 'event_batch_files' in tables:
+                    import terminal_events
+                    terminal_events.cleanup(db, directory, dispatch)
+                if 'goal_checkpoints' in tables:
+                    for payload, in db.execute("SELECT payload FROM goal_checkpoints WHERE dispatch=?", (dispatch,)):
+                        path = directory / checkpoint_filename(payload)
+                        if path.is_file() and not path.is_symlink() and path.resolve() == path:
+                            raw = payload.encode()
+                            if path.stat().st_size == len(raw) and path.read_bytes() == raw:
+                                path.unlink(missing_ok=True)
+                if 'archived_progress' in tables:
+                    for event, in db.execute("SELECT id FROM archived_progress WHERE dispatch=?", (dispatch,)):
+                        remove_owned_json(directory / ("monitor-goal-" + key(event) + ".json"), "dispatch_id", dispatch)
             watches = directory / ".monitor-followup"
             if not watches.exists() and not watches.is_symlink():
                 for dispatch in dispatches:
@@ -172,10 +191,22 @@ def use_server_home():
     config = ROOT / "mcp_config.json"
     if config.is_file():
         settings = json.loads(config.read_text(encoding="utf-8-sig"))
-        entry = settings["mcpServers"][monitor_connection(settings)]
+        key = monitor_connection(settings)
+        entry = settings["mcpServers"][key]
         env = monitor_env(entry, ROOT)
         os.environ["CODEX_HOME"] = str(codex_home(env, cwd=ROOT))
         os.environ["DSH_HOME"] = str(dsh_home(env, cwd=ROOT))
+        return ROOT.name + "_" + key
+    return ROOT.name + "_monitor"
+
+
+def quiet_terminal(db, conversation, receipt):
+    if receipt.get("status") not in TERMINAL or receipt.get("pending_questions"):
+        return False
+    import dispatch_notices
+    import terminal_events
+    return (terminal_events.read(db, conversation, receipt) or terminal_events.requested_abort(db, receipt)
+            or dispatch_notices.silent(db, receipt))
 
 
 def deliver(event, emit=None):
@@ -202,6 +233,11 @@ def deliver(event, emit=None):
                     return {"decision": "deny", "reason": "Monitor is already delivering events for this dispatch."}
         return {"decision": "allow"}
     if phase == "PostToolUse" and safe_watches:
+        call = event.get("toolCall")
+        if isinstance(call, dict) and call.get("name") != "schedule":
+            import terminal_events
+            terminal_events.observe_tool(event, conversation, use_server_home(), artifacts)
+            return {}
         dispatch = timer_dispatch(event)
         if dispatch:
             use_server_home()
@@ -213,6 +249,8 @@ def deliver(event, emit=None):
                         if event_followup.watched(db, dispatch):
                             if event_followup.listener_ready(db) or routing.dsh_alerts.requires_events(db, dispatch):
                                 return {}  # A late timer must not override a healthy listener.
+                            if db.execute("SELECT 1 FROM event_outbox WHERE dispatch=? AND attempted_ms<>0", (dispatch,)).fetchone():
+                                return {}  # Keep the watch until the original send has been reconciled.
                             db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
                             db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))
                         register_directory(db, conversation, artifacts)
@@ -239,6 +277,16 @@ def deliver(event, emit=None):
         pending = ((version >= 8 and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0 LIMIT 1", (conversation,)).fetchone())
                    or (version >= 9 and db.execute("SELECT 1 FROM question_notifications WHERE conversation_id=? AND state='pending' LIMIT 1", (conversation,)).fetchone()))
     # Keep the writer -> watch lock order used by timer registration and deletion.
+    import event_followup
+    with routing.connection() as snapshot:
+        archive = event_followup.has_checkpoints(snapshot) and snapshot.execute(
+            "SELECT 1 FROM goal_checkpoints WHERE saved=0 LIMIT 1").fetchone()
+    if archive:
+        try:
+            with routing.connection(True) as dest:
+                event_followup.archive_checkpoints(dest, conversation, artifacts)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
     # A failed host write must leave both notification and goal progress retryable.
     with (routing.connection(True) if pending else nullcontext()) as db:
         steps = (question_notifications(conversation, artifacts, db) + panel_notifications(conversation, artifacts, db)
@@ -320,6 +368,8 @@ def panel_notifications(conversation, artifacts, transaction=None):
             save_receipt(artifacts, dispatch, receipt, db=db)
             register_directory(db, conversation, artifacts)
             db.execute("UPDATE jobs SET panel_notified=1 WHERE id=?", (dispatch,))
+            if quiet_terminal(db, conversation, receipt):
+                continue
             notice = localize("面板回复已从 {1} 启动派单 {0}。状态：{2}。执行器：{3}。请读取 {4} 跟进本单，避免重复提交。",
                               dispatch, parent, receipt["status"], receipt["executor"], filename)
             steps.append({"systemMessage": {"systemMessage": notice}})
@@ -425,10 +475,12 @@ def read_watches(artifacts, watches, conversation, target, *, after_emit=None):
                 except ValueError:
                     receipt = {"dispatch_id": dispatch, "status": "unavailable"}
                 status = receipt["status"]
-                progress = receipt.get("goal", {}).get("report_ms") if status == "running" else None
-                if receipt.get("goal") and (progress or status in TERMINAL):
+                if receipt.get("goal") and status == "running":
+                    # A user timer still polls. Questions use their own notification.
+                    continue
+                if receipt.get("goal") and status in TERMINAL:
                     attempt = receipt.get("attempt_id")
-                    delivery = f"{attempt}:{progress or status}"
+                    delivery = f"{attempt}:{status}"
                     if watch.get("delivered") == delivery and result.is_file():
                         continue
                     cursor = watch.get("goal_cursor", 0) if watch.get("goal_attempt") == attempt else 0
@@ -482,6 +534,10 @@ def read_watches(artifacts, watches, conversation, target, *, after_emit=None):
 
 
 def terminal_notice(dispatch, receipt, result):
+    if receipt["status"] in TERMINAL:
+        with routing.connection() as db:
+            if quiet_terminal(db, result.parent.name, receipt):
+                return {}
     notice = localize("派单回执 {0}: {1}。", dispatch, receipt["status"])
     if receipt.get("executor") in routing.EXECUTORS:
         notice += localize("执行器：{0}。", receipt["executor"])

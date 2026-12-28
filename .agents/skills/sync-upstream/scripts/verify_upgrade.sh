@@ -28,12 +28,10 @@ fi
 
 # 3. Verify RUNTIME_FILES covers all actual plugin runtime files.
 "$PY" - <<'EOF'
-import pathlib, re, sys
-text = pathlib.Path("plugin/updates.py").read_text(encoding="utf-8")
-m = re.search(r'RUNTIME_FILES = """(.*?)"""', text, re.S)
-if not m:
-    sys.exit("ERROR: RUNTIME_FILES not found in plugin/updates.py")
-listed = set(m.group(1).split())
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path("plugin").resolve()))
+import updates
+listed = set(updates.RUNTIME_FILES)
 root = pathlib.Path("plugin")
 actual = set()
 for folder, suffixes in (
@@ -81,6 +79,7 @@ env CODEX_HOME="$ISO_CODEX" PYTHONPATH=tests PYTHONUTF8=1 \
   PATH="${EXTRA_PATH}${PATH}" "$PY" -m unittest \
   test_omp_dispatch \
   test_dsh_desktop_providers \
+  test_mcp_input \
   test_release_gates \
   test_audit_panel \
   test_cli_updates \

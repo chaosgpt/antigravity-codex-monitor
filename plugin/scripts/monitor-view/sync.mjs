@@ -8,6 +8,7 @@ import { mkdir, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { home } from '../dsh-session.mjs';
+import { scheduleStopKey } from '../dsh-automation.mjs';
 
 const valid = /^session-[\w-]{1,128}$/;
 const installed = new WeakMap();
@@ -62,6 +63,13 @@ export function assemble(events, receipts = new Map()) {
       turn.plan_count = plans.size;
       const roles = new Set(reminder.map(m => receipts.get(m.data.id).host));
       if (roles.size === 1 && ['desktop','sdk'].includes([...roles][0])) turn.host = [...roles][0];
+      if (!e && !user.length) {
+        const batches = reminder.map(m => receipts.get(m.data.id));
+        const {instance, role} = batches[0];
+        if (instance && batches.every(b => b.instance === instance && b.role === role && b.slots.length === b.length)) {
+          turn.scheduleControl = {role, instance, key:scheduleStopKey(instance,batches.flatMap(b => b.slots))};
+        }
+      }
     }
     if (e && reason) turn.end = e.seq;
     if (parts.length > 1) turn.earlier = parts.slice(0,-1).map(p => p.text).join('\n\n');
@@ -183,8 +191,10 @@ function evidence(sid, ledger) {
   const receipts = new Map();
   if (ledger) {
     const map = ledger.prepare("SELECT 1 FROM sqlite_master WHERE name='replicas'").get();
-    const sql = map ? 'SELECT r.plan,r.message,p.host FROM runs r LEFT JOIN replicas p ON p.plan=r.plan '+
-      'AND p.generation=r.instance WHERE r.sid=?' : 'SELECT plan,message FROM runs WHERE sid=?';
+    const sql = map ? 'SELECT r.plan,r.slot,r.message,p.host,s.host AS role,s.generation AS instance '+
+      'FROM runs r LEFT JOIN replicas p ON p.plan=r.plan AND p.generation=r.instance '+
+      "LEFT JOIN sessions s ON r.state='running' AND s.sid=r.sid AND s.generation=r.instance WHERE r.sid=?"
+      : 'SELECT plan,message FROM runs WHERE sid=?';
     const consumed = new Map();
     if (ledger.prepare("SELECT 1 FROM sqlite_master WHERE name='run_inputs'").get()) {
       for (const row of ledger.prepare('SELECT message,consumed FROM run_inputs WHERE sid=?').all(sid))
@@ -192,8 +202,10 @@ function evidence(sid, ledger) {
     }
     for (const row of ledger.prepare(sql).all(sid)) {
       const message = consumed.get(row.message) || row.message;
-      if (!receipts.has(message)) receipts.set(message,Object.assign([],{host:row.host}));
+      if (!receipts.has(message)) receipts.set(message,Object.assign([],
+        {host:row.host,instance:row.instance,role:row.role,slots:[]}));
       const plans = receipts.get(message);
+      if (row.instance && row.instance === plans.instance) plans.slots.push([row.plan,row.slot,sid,row.message]);
       if (plans.host !== row.host) plans.host = undefined;
       plans.push(row.plan);
     }
@@ -277,12 +289,14 @@ function write(db, path, cut) {
     }
     const tail = turns.at(-1);
     if (interrupted && tail?.status === 'running') tail.status = 'interrupted';
+    const scheduleControl = tail?.status === 'running' ? tail.scheduleControl : undefined;
+    if (tail) delete tail.scheduleControl;
     if (!rollback && seq === prev?.seq && tail?.status === 'running' &&
         prev.turns.at(-1)?.status !== 'running') return;
     // A new writer may advance an existing sequence only after receiving a
     // native turn/start. A retired Session object cannot overwrite a newer generation.
     const generation = rollback ? randomUUID() : (writer?.token ?? prev?.generation ?? '');
-    const content = {version:2, conversation:owner, seq, generation, startTime:events[0]?.time,
+    const content = {version:2, conversation:owner, seq, generation, scheduleControl, startTime:events[0]?.time,
       pressure:(!host && !rollback && prev?.seq === seq ? prev.pressure : pressure) ?? (!rollback ? prev?.pressure : undefined),
       history:digest(turns), turns:recent(turns), total:turns.length};
     const rev = digest(content);

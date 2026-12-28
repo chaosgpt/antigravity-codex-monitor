@@ -263,6 +263,65 @@ def external_boundary(snapshot, row, request_id):
     return end + 1 if type(end) is int and end >= entry["seq"] else None
 
 
+def schedule_only(entry):
+    # A user turn can include a reminder too. Only an autonomous schedule
+    # can yield to the ordinary continuation's bounded idle wait.
+    return entry.get("source") == "schedule" and not entry.get("request")
+
+
+SCHEDULE_PREFIX = "schedule:"
+
+
+def _schedule_token(snapshot, owner, sid, dispatch):
+    control = snapshot.get("scheduleControl")
+    turns = snapshot.get("turns")
+    if (snapshot.get("conversation") != owner or snapshot.get("sync_issue") or not turns
+            or not isinstance(control, dict) or control.get("role") not in ("desktop", "sdk")
+            or not routing.is_identity(control.get("instance"))
+            or not isinstance(control.get("key"), str) or not re.fullmatch("[0-9a-f]{64}", control["key"])):
+        return None
+    tail = turns[-1]
+    if tail.get("status") != "running" or not schedule_only(tail) or tail.get("owner", owner) != owner:
+        return None
+    # Unlike a history revision, this stays stable as the assistant streams.
+    binding = [owner, sid, dispatch, tail["seq"], control["role"], control["instance"], control["key"]]
+    return SCHEDULE_PREFIX + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+
+def stop_schedule_turn(dispatch, token, scope):
+    """Stop exactly the projected native turn. Never start or switch schedulers."""
+    import dsh_automation
+    stale = localize("定时轮次已结束或已变化，请刷新面板")
+    with routing.connection() as db:
+        job = db and db.execute("SELECT * FROM jobs WHERE id=? AND executor='dsh'", (dispatch,)).fetchone()
+        if not job or (scope and job["conversation"] != scope) or job["status"] not in ("completed","failed","aborted"):
+            raise ValueError(stale)
+        owner = job["conversation"]
+        sid = routing.continuation_session("dsh", json.loads(job["trace"]),
+            job["native_session_id"] if "native_session_id" in job.keys() else None, job["resume"])
+        head = sid and routing.native_session_head(db, "dsh", sid)
+        if not head or head["id"] != dispatch:
+            raise ValueError(stale)
+    snapshot = live(owner, sid)
+    if _schedule_token(snapshot, owner, sid, dispatch) != token:
+        raise ValueError(stale)
+    control = snapshot["scheduleControl"]
+    host = dsh_native.descriptor() if control["role"] == "desktop" else dsh_automation.sdk_descriptor()
+    if (not host or host.get("role") != control["role"] or host.get("instance") != control["instance"]
+            or host.get("scheduleStop") != 1):
+        raise ValueError(localize("定时任务宿主已变化或不可用，请刷新面板"))
+    request = dict(action="stopScheduleTurn", sid=sid, owner=owner, host=host,
+                   instance=control["instance"], key=control["key"])
+    try:
+        rows = list(dsh_native.desktop_rows(request, timeout=5))
+    except (ValueError, OSError, KeyError) as exc:
+        raise ValueError(localize("未能确认定时轮次中止结果，请刷新面板核对")) from exc
+    if (not rows or not rows[-1].get("ok") or
+            not any(r.get("type") == "result" and r.get("data") == {"requested": True} for r in rows)):
+        raise ValueError(stale)
+    return {"requested": True}
+
+
 def merge(group, sid, traces):
     did, row, turn = group[-1]
     seen = {traces[did].get("dsh_request") for did, _, _ in group}
@@ -317,9 +376,13 @@ def merge(group, sid, traces):
             continue
         target.setdefault("dsh_external", []).append(entry)
     if events and events[-1].get("status") == "running" and turn.get("status") != "running":
-        turn["can_continue"] = False
+        if not schedule_only(events[-1]):
+            turn["can_continue"] = False
         turn.pop("compact_action", None)
         turn["dsh_external_running"] = True
+        token = _schedule_token(snapshot, row["conversation"], sid, group[-1][0])
+        if token:
+            turn["dsh_schedule_token"] = token
     if (
         last.get("dsh_request")
         and last.get("dsh_delivery") in ("opened", "accepted", "prepared")

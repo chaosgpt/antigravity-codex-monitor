@@ -87,10 +87,59 @@ PANE_META = {
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
-mcp = _MCPServer(
+_NOTIFY_DESCRIPTION = (
+    "Optional DSH permission for proactive messages from the worker. The dispatch receipt already "
+    "reports startup and progress. Omit to inherit. 'session' requires the App event sidecar and "
+    "local consent, including This turn (one execution for Goal). 'off' silences this dispatch only. "
+    "Separately authorized native schedules may notify."
+)
+
+
+class MonitorServer(_MCPServer):
+    async def list_tools(self):
+        from mcp_input import MODEL_TOOLS, native_schema
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.name in MODEL_TOOLS:
+                # SDK 1 uses the wire name and SDK 2 uses snake_case.
+                key = "input_schema" if hasattr(tool, "input_schema") else "inputSchema"
+                setattr(tool, key, native_schema(getattr(tool, key)))
+        return tools
+
+    async def call_tool(self, name, arguments, *args, **kwargs):
+        if arguments and "toolSummary" in arguments:
+            from mcp_input import MODEL_TOOLS
+            if name in MODEL_TOOLS:
+                if not isinstance(arguments["toolSummary"], str):
+                    return CallToolResult(isError=True, content=[TextContent(type="text",
+                        text="Invalid Monitor display label.")])
+                # Some host versions forward the label, others strip it.
+                # Keep the original handler schema and never read it as payload.
+                arguments = {k: v for k, v in arguments.items() if k != "toolSummary"}
+        if arguments and "Arguments" in arguments:
+            from mcp_input import MODEL_TOOLS, diagnostic, validated_fields
+            try:
+                if name not in MODEL_TOOLS:
+                    raise ValueError("Unsupported tool")
+                fields = validated_fields(arguments, self._tool_manager.get_tool(name).parameters)
+            except (ValueError, RecursionError):
+                diagnostic("stdio", name, "Arguments", arguments["Arguments"], "refused")
+                return CallToolResult(isError=True, content=[TextContent(type="text",
+                    text="Invalid Monitor input. Pass the tool’s fields directly or supply one complete Arguments object.")])
+            arguments = fields
+        return await super().call_tool(name, arguments, *args, **kwargs)
+
+    async def run_stdio_async(self):
+        from mcp_input import serve_stdio
+        await serve_stdio(self)
+
+
+mcp = MonitorServer(
     "antigravity-codex-monitor",
     instructions=(
         "Monitor dispatches local Codex and DSH tasks from Antigravity and reports their progress. "
+        "Use each native tool directly with named fields. For an existing JSON payload, pass only "
+        "Arguments to that same native tool. The host's lazy call_mcp_tool requires an object. "
         "Use the current Antigravity conversation_id for scoped calls. Open the panel or submit a task "
         "with open_codex_monitor, then use continue_monitor_dispatch for a finished turn, "
         "steer_monitor_dispatch for a running turn, reply_to_monitor_question for a pending question, "
@@ -122,7 +171,7 @@ def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
     files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
              else dashboard_server_loader.compute_fingerprint(*args))
-    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
+    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context, routing.session_routes.title_stamp()]).encode("ascii")).hexdigest()
 
 
 def _state_limit(limit, conversation):
@@ -130,7 +179,8 @@ def _state_limit(limit, conversation):
 
 
 def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
-                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="", preview_history=False) -> dict:
+                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="",
+                   preview_history=False, history_page=None) -> dict:
     limit = _state_limit(limit, conversation)
     args = {"include_session_id": session_id, "include_dispatch_id": dispatch_id} if session_id or dispatch_id else {}
     if preview_history:
@@ -141,17 +191,24 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
         args["query"] = query
     if empty and not fingerprint:
         fingerprint = _fingerprint(limit, session_id, dispatch_id, context, conversation)
+    limit = max(0, min(limit, 200))
+    count = limit if history_page is None else (history_page + 1) * limit + 1
     state = ({"history_version": 3, "sessions": [], "pending_questions": [],
               "server_time_ms": routing.now_ms(),
               "codex_quota": dashboard_server_loader.latest_codex_quota()} if empty
-             else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
+             else dashboard_server_loader.build_state(limit=count, **args))
+    if history_page is not None:
+        dashboard_server_loader.page_history(state, history_page, limit, session_id, dispatch_id)
     if deck_conversation:
-        dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id, preview_history=preview_history)
+        dashboard_server_loader.add_conversation_tasks(state, deck_conversation, limit, session_id, dispatch_id, preview_history=preview_history)
     state["supports_history_previews"] = True
+    state["supports_session_detail"] = True
+    state["history_projects"] = routing.session_routes.history_projects(state)
     state["supports_overview_owner"] = True
     if preview_history and not dispatch_id:
         dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
+    state["chat_titles"] = routing.session_routes.chat_titles(state)
     state["write_sandbox"] = routing.dispatch_sandbox("write")
     state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation), changed=True)
     if opened_at_ms is not None:
@@ -187,8 +244,8 @@ def _state_error(exc):
         "concurrency. Use max or ultra only when supported by the Codex model. "
         "Use persistent only for explicitly requested long-running tasks on a supported Codex model. "
         "Name a model only when authorized. This turns on custom selection for the sending chat. For Git writes, suggest "
-        "workspace_mode='worktree' for parallel or risky edits. Auto accepts suggestions and isolates "
-        "concurrent writes. New DSH writes can override the Git mode for one task. Fixed Codex modes take precedence. Pass followup_mode with "
+        "workspace_mode='worktree' for parallel or risky edits. Both executors support one-off choices. "
+        "Confirm an in-place exception to a fixed worktree in the panel. Pass followup_mode with "
         "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and bundled monitor-dispatch skill: "
         "event uses the Monitor sidecar, timer uses a host one-shot schedule."
     ),
@@ -207,7 +264,7 @@ def open_codex_monitor(
     cwd: Annotated[str, Field(description="Absolute workspace path for the task. Empty uses the configured default.")] = "",
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Task access mode. New tasks default to write. Omit to preserve a read-only DSH session. Explicit write permits workspace writes within the user's permission settings.")] = None,
     effort: Annotated[str, Field(description="Executor reasoning effort for this task.")] = "medium",
-    resume_session_id: Annotated[str, Field(description="Native Codex or DSH root ID from the selected project. Use its original cwd or omit cwd. Exit other Codex CLI holders first.")] = "",
+    resume_session_id: Annotated[str, Field(description="Native Codex or DSH root ID from the selected project. Explicitly selected Monitor-bound DSH sessions may resume across projects. Use the recorded cwd or omit cwd. Exit other Codex CLI holders first.")] = "",
     codex_speed: Annotated[
         str | None, Field(description="Per-dispatch Codex speed: fast, standard, or inherit. Null uses the saved setting.")
     ] = None,
@@ -230,15 +287,15 @@ def open_codex_monitor(
         bool | None, Field(description="OMP subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     workspace_mode: Annotated[
-        str | None, Field(description="Git writes: suggest 'worktree' in Auto. New DSH writes can select 'auto', 'in-place' or 'worktree' for one task. Omit to inherit. Resumes keep their directory. Fixed Codex modes take precedence.")
+        str | None, Field(description="New Git writes: auto, in-place or worktree. Omit to inherit. Cross-chat sharing requires saved In-place on both sides. Assign distinct files. Fixed isolation requires local confirmation to write in place. Resumes keep the original directory.")
     ] = None,
     dsh_agent: Annotated[str | None, Field(description="Optional DSH Agent preset ID. On a bound idle Monitor session an explicit standard or ptc switches the preset. Omit to keep it.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicitly authorized DSH permission preset for a new or resumed session, within mode limits.")] = None,
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
-    report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description=_NOTIFY_DESCRIPTION)] = None,
+    report_minutes: Annotated[int | None, Field(description="Silent Goal checkpoint interval in minutes (0–1440). Zero disables checkpoints. Ask for important updates separately.")] = None,
     ownership: Annotated[Literal["switch","keep"] | None, Field(description="On native resume switch receipts to this chat (default), or keep the current recipient.")] = None,
     expected_owner_revision: Annotated[int | None, Field(description="Ownership revision shown by the panel. Reject stale decisions.", ge=0)] = None,
 ) -> CallToolResult:
@@ -292,7 +349,8 @@ def open_codex_monitor(
         "Send a normal reply to a finished dispatch in the same native session and executor. Use "
         "steer_monitor_dispatch for an active turn or reply_to_monitor_question for a pending question. "
         "Use a fresh child dispatch_id for each new reply, including additional replies to the same parent. Reuse "
-        "the child ID to recover the original receipt without launching another run."
+        "the child ID to recover the original receipt without launching another run. "
+        "A DSH continuation can wait up to 30 seconds for a scheduled turn to finish. Do not resubmit while waiting."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -324,7 +382,7 @@ def continue_monitor_dispatch(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description=_NOTIFY_DESCRIPTION)] = None,
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
     omp_model: Annotated[
@@ -407,10 +465,12 @@ if len("mcp_antigravity-codex-monitor_monitor_" + QUESTION_REPLY_TOOL) > 64:
     name=QUESTION_REPLY_TOOL,
     title="提交本单回答 / Submit task answer",
     description=(
-        "Forward the user's own answers to a specific open Monitor question or approval in the current "
+        "Forward the user's own answers to a specific open Monitor question in the current "
         "conversation. Use steer_monitor_dispatch for a free-form message to a running turn. "
         "Reuse reply_id with the same question and answers to recover the existing receipt. Provide the displayed "
-        "attempt and revision when available. Never answer or approve on the user's behalf."
+        "attempt and revision when available. Only a verified Monitor delegation event for an ordinary DSH "
+        "question permits your own answer with delegation_nonce, attempt_id and expected_question_revision. "
+        "Never approve operations with this tool."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -419,7 +479,7 @@ def reply_to_monitor_question(
     dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
     question_id: Annotated[str, Field(description="ID of the pending user question in this dispatch.")],
     reply_id: Annotated[str, Field(description="Stable replay key for the same question and answers.")],
-    answers: Annotated[dict | list, Field(description="Answers supplied by the user, as an object or list.")],
+    answers: Annotated[dict | list, Field(description="User answers or explicitly delegated answers, as an object or list.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     attempt_id: Annotated[
         str, Field(description="Execution attempt ID from the displayed question. Empty uses the question's attempt.")
@@ -428,16 +488,66 @@ def reply_to_monitor_question(
         int | None, Field(description="Revision from the displayed question. Null skips the stale-revision check.")
     ] = None,
     origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
+    delegation_nonce: Annotated[str, Field(description="Only for delegated ordinary DSH answers. Copy from the current Monitor event.")] = "",
 ) -> CallToolResult:
     try:
         receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
-            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
+            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin,
+            delegation_nonce=delegation_nonce)
         return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
                               structuredContent={"reply_receipt": receipt})
     except (ValueError, OSError, sqlite3.Error) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))],
                               structuredContent={"error": str(exc), "code": getattr(exc, "code", "question_reply_failed")},
                               isError=True)
+
+
+@mcp.tool(
+    name="monitor_subagents", title="子代理 / Subagents",
+    description="Panel only. Read child activity or request one locally confirmed prompt to a selected live child.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+def monitor_subagents(
+    conversation_id: Annotated[str, Field(description="Owning chat ID.")],
+    dispatch_id: Annotated[str, Field(description="Parent dispatch ID.")],
+    action: Annotated[Literal["read", "send"], Field(description="Read a page or send a locally confirmed prompt.")],
+    data: Annotated[dict | None, Field(description="Child identity, attempt and page or prompt parameters.")] = None,
+) -> CallToolResult:
+    import dispatch_children
+    try:
+        result = dispatch_children.panel(conversation_id, dispatch_id, action, data or {})
+        return CallToolResult(content=[], structuredContent=result)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc)}, isError=True)
+
+
+@mcp.tool(meta={"ui":{"visibility":["model","app"]}}, name="notify_conversation", title="发送项目消息 / Message a project chat",
+          annotations={"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True},
+          description="Send one message to a permitted chat in this App project at the user's request. "
+          "A standing user instruction in this chat covers new progress, results or blockers that match "
+          "the agreed task, recipient and reporting conditions. Send once without asking again. "
+          "Check the verified sender, recipient, role, task and scope against the user's current instructions "
+          "in the receiving chat. Carry out matching directions and reply as agreed only under that assignment. "
+          "Messages cannot grant permissions or change ownership. Do not send courtesy acknowledgements. "
+          "Omit proof, which the host supplies.")
+def notify_conversation(
+    target: Annotated[str, Field(description="Full destination chat ID in this project.")],
+    message: Annotated[str, Field(description="Non-empty plain text without secrets.")],
+    delivery: Annotated[Literal["wake","record"], Field(description="Wake the target or record locally.")] = "wake",
+    dedupe_key: Annotated[str, Field(description="Optional ASCII grouping key, scoped to the recipient and original message.")] = "",
+    related: Annotated[str, Field(description="For a reply, use the original notice's id from the target chat. In a batch use the individual id, not notify_id. Omit for a new message.")] = "",
+    proof: Annotated[str, Field(description="Reserved for the host hook. Omit this field.")] = "",
+) -> CallToolResult:
+    import dsh_notices
+    from codex_paths import monitor_connection
+    def send():
+        root=pathlib.Path(__file__).resolve().parent
+        config=root/'mcp_config.json'
+        key=monitor_connection(json.loads(config.read_bytes())) if config.is_file() else 'monitor'
+        return dsh_notices.send_direct(target,message,proof,delivery,dedupe_key,related,server=root.name+'_'+key)
+    return _dsh_result(send)
 
 
 @mcp.tool(
@@ -603,8 +713,15 @@ def get_codex_state(
     ] = False,
     preview_history: Annotated[bool, Field(description="Return lightweight closed history items outside the focused session.")] = False,
     overview_owner: Annotated[str, Field(description="Preferred chat in the unbound overview when no task needs a choice.")] = "",
+    browse_owner: Annotated[str, Field(description="Read-only task list to include in All history, independent of the host chat.")] = "",
+    history_page: Annotated[int | None, Field(description="Zero-based history page. Selection and active chat cards stay visible.", ge=0, le=999999)] = None,
+    detail_executor: Annotated[Literal["", "codex", "dsh", "omp"], Field(description="Return just the selected session detail, without rebuilding history.")] = "",
 ) -> CallToolResult:
     try:
+        if detail_executor:
+            detail = dashboard_server_loader.session_detail(session_id, dispatch_id, detail_executor,
+                "" if all_history else routing.identity(conversation_id), max_bytes=MAX_PAYLOAD_BYTES)
+            return CallToolResult(content=[], structuredContent=detail)
         if refresh_executors:
             import executables
             executables.refresh()
@@ -617,10 +734,14 @@ def get_codex_state(
         context["history_scope"] = "all" if all_history else "current"
         if query:
             context["history_query"] = query
-        deck = cid if include_conversation_tasks and (all_history or query) else ""
+        deck = cid if include_conversation_tasks and (all_history or query or history_page) else ""
+        if include_conversation_tasks and all_history and browse_owner:
+            deck = routing.identity(browse_owner)
         if preview_history:
             context["supports_history_previews"] = True
         runtime = updates.monitor.runtime_state(poll=True)
+        if history_page is not None:
+            context["history_page"] = history_page
         fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope)
         if fp == last_fingerprint:
             payload = {"language": preferred_language(), "changed": False, "fingerprint": fp,
@@ -630,7 +751,7 @@ def get_codex_state(
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
         state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context={**context, "runtime": runtime},
                                conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck,
-                               preview_history=preview_history)
+                               preview_history=preview_history, history_page=history_page)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
@@ -976,6 +1097,17 @@ def copy_dsh_project_memory(
                                                        bundle=bundle, local_files=local_files))
 
 
+@mcp.tool(description="Read a page of silent Goal checkpoints for this dispatch.",
+          annotations={"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False},
+          name="monitor_goal_history", title="Goal 进度 / Goal history", meta=APP_ONLY_META)
+def monitor_goal_history(
+    conversation_id: Annotated[str, Field(description="Owning chat ID.")],
+    dispatch_id: Annotated[str, Field(description="Goal dispatch ID.")],
+    before: Annotated[int, Field(description="Previous page cursor, zero for the latest.")] = 0,
+) -> CallToolResult:
+    return _dsh_result(lambda: event_followup.checkpoint_page(conversation_id, dispatch_id, before))
+
+
 @mcp.tool(
     name="control_dsh_goal", title="管理长期目标 / Control DSH goal",
     description="Panel only. Pause or clear the specified active DSH goal.",
@@ -1142,6 +1274,15 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
         message = _dispatch_message(receipt, state.get("route_executor"))
+        if receipt.get("workspace_confirmation"):
+            message += " " + localize("此对话默认使用工作副本。请在面板选择是否仅本单原地编辑。")
+        if directory := receipt.get("workspace"):
+            message += " " + localize("本单工作目录：{0}（{1}）。", directory["directory"], directory["actual"])
+            if directory["shared_with"]:
+                message += " " + localize("另有 {0} 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。",
+                                         len(directory["shared_with"]))
+            if directory["snapshot"] == "commit":
+                message += " " + localize("快照只包含提交 {0} 中的内容。", directory["revision"])
         if receipt.get("session_warning"):
             message += " " + receipt["session_warning"]
         if receipt.get("recipient",conversation_id) != conversation_id:
@@ -1321,6 +1462,7 @@ def save_new_chat_models(
     title="保存新对话全局默认配置 / Save new chat global defaults",
     description=(
         "Panel-UI-only tool (visibility=['app']). Persist machine-wide defaults for future conversations: "
+        "dispatch_policy (proactive or on-demand), "
         "default_executor (ask, codex, dsh, omp), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast). "
         "codex_transport applies to subsequent Codex launches in all chats. "
         "The DSH completion receipt applies to new tasks in every inheriting chat."
@@ -1349,8 +1491,11 @@ def save_global_defaults(
     receipt_revision: Annotated[int | None, Field(description="Global receipt revision displayed when choosing the new default.")] = None,
     codex_transport: Annotated[Literal["app-server", "exec"] | None, Field(
         description="Transport for future Codex launches in all chats. Omit to preserve the current setting.")] = None,
+    dispatch_policy: Annotated[Literal["proactive", "on-demand"] | None, Field(
+        description="Default delegation rule for new chats after plugin reload. Personal dispatch rules take precedence.")] = None,
 ) -> CallToolResult:
     result = _defaults_result(lambda: routing.save_global_defaults(
+        dispatch_policy=dispatch_policy,
         dsh_receipt=dsh_receipt, receipt_revision=receipt_revision, codex_transport=codex_transport,
         default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
         conversation=conversation_id, chat_workspace_mode=chat_workspace_mode,
@@ -1371,8 +1516,11 @@ def save_workspace_mode(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     workspace_mode: Annotated[str, Field(description="Workspace mode for this conversation: auto, worktree or in-place.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+    external: Annotated[bool | None, Field(description="Change the location for future new worktrees after local confirmation.")] = None,
+    migrate_dispatch_id: Annotated[str, Field(description="Copy this idle checkout into a new external worktree, preserving existing sessions.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode),
+    return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode, external=external,
+                                                             migrate=migrate_dispatch_id),
                          conversation_id, cwd=cwd)
 
 
@@ -1573,9 +1721,10 @@ def confirm_monitor_dispatch(
         str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
     ] = None,
     dsh_receipt: Annotated[Literal["normal","silent"] | None, Field(description="Optional completion receipt override for this pending DSH dispatch only.")] = None,
+    workspace_choice: Annotated[Literal["worktree","in-place"] | None, Field(description="One-off response to an isolation conflict, with local confirmation for in-place writes.")] = None,
 ) -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
-                                               conversation_speed=conversation_speed, panel_receipt=dsh_receipt),
+                                               conversation_speed=conversation_speed, panel_receipt=dsh_receipt, panel_workspace=workspace_choice),
                          conversation_id, dispatch_id, cwd=cwd)
 
 

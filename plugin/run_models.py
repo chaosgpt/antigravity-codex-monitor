@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from codex_paths import dsh_home
+from mcp_input import decode_object, unpack_native
 
 try:
     from compression import zstd
@@ -60,10 +61,15 @@ def _dispatch_id(call):
         args = args.get("Arguments")
     elif name != "open_codex_monitor" and not str(name).endswith("_open_codex_monitor"):
         return None
+    elif "Arguments" in args:
+        try:
+            args = unpack_native({k: v for k, v in args.items() if k != "toolSummary"})
+        except (ValueError, RecursionError):
+            return None
     if isinstance(args, str):
         try:
-            args = json.loads(args)
-        except ValueError:
+            args = decode_object(args)
+        except (ValueError, RecursionError):
             return None
     return args.get("dispatch_id") if isinstance(args, dict) and args.get("prompt") else None
 

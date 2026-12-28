@@ -964,22 +964,41 @@ class OmpRoutingTests(TempHome):
         subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
         routing.save_global_defaults(default_executor="codex")
         with self.available("codex", "omp"):
-            for mode, suggestion, isolate in (
-                ("in-place", "worktree", False), ("auto", "worktree", True), ("worktree", "in-place", True)
+            for chat, mode, suggestion, isolate in (
+                ("in-place-default", "in-place", None, False),
+                ("in-place-worktree", "in-place", "worktree", True),
+                ("auto-worktree", "auto", "worktree", True),
+                ("worktree-default", "worktree", None, True),
             ):
-                with self.subTest(mode=mode):
-                    routing.save_workspace_mode(mode, mode)
-                    reply = server.set_monitor_executor("omp", mode)
+                with self.subTest(case=chat):
+                    routing.save_workspace_mode(chat, mode)
+                    reply = server.set_monitor_executor("omp", chat)
                     self.assertFalse(reply.model_dump(by_alias=True).get("isError"), reply)
                     with routing.connection() as db:
-                        self.assertEqual(tuple(routing.executor_request(db, mode)), ("omp", 1))
-                    receipt = routing.prepare(mode, mode, "edit", str(self.cwd), workspace_mode=suggestion)
+                        self.assertEqual(tuple(routing.executor_request(db, chat)), ("omp", 1))
+                    receipt = routing.prepare(chat, chat, "edit", str(self.cwd), workspace_mode=suggestion)
                     self.assertEqual(receipt["executor"], "omp")
-                    job = self.job(mode)
+                    job = self.job(chat)
                     self.assertEqual(bool(json.loads(job["trace"])["workspace_plan"]["target"]), isolate)
                     with routing.connection() as db:
-                        self.assertIsNone(routing.executor_request(db, mode))
+                        self.assertIsNone(routing.executor_request(db, chat))
                     worker.save(job, {"workdir": str(self.cwd)}, "completed")
+            # Fixed worktree requires panel confirmation before weakening to in-place.
+            routing.save_workspace_mode("worktree-exception", "worktree")
+            reply = server.set_monitor_executor("omp", "worktree-exception")
+            self.assertFalse(reply.model_dump(by_alias=True).get("isError"), reply)
+            pending = routing.prepare("worktree-exception", "worktree-exception", "edit", str(self.cwd),
+                                      workspace_mode="in-place")
+            self.assertEqual(pending["status"], "pending")
+            self.assertTrue(pending.get("workspace_confirmation"))
+            receipt = routing.choose("worktree-exception", "omp", "worktree-exception",
+                                     panel_workspace="worktree")
+            self.assertEqual(receipt["executor"], "omp")
+            job = self.job("worktree-exception")
+            self.assertTrue(bool(json.loads(job["trace"])["workspace_plan"]["target"]))
+            with routing.connection() as db:
+                self.assertIsNone(routing.executor_request(db, "worktree-exception"))
+            worker.save(job, {"workdir": str(self.cwd)}, "completed")
 
     def test_choose_routes_to_omp(self):
         with routing.connection(True) as db:

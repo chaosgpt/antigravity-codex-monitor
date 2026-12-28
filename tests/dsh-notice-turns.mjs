@@ -17,27 +17,52 @@ const reminder={id:'due',source:{kind:'schedule'},content:[{type:'text',
   text:'[SCHEDULE REMINDER BATCH]\nreminders_json: '+JSON.stringify([
     {schedule_id:'once',occurrence_at:slot,reminder_prompt:'fixture'}])}]};
 const user=id=>({id,source:{kind:'user',rpcId:id}});
-let tool;
+let tool, peer;
+const permission=process.argv[4]||'read-only';
 const services={
   schedule:{
     async catalog(){return [{target:{sessionId:sid},id:'once',status:'ended',updatedAt:slot}]},
     async history(){return {records:[{messageId:'due',targetSessionId:sid,scheduledAt:slot}]}}
   },
   agents:{get:()=>undefined}, workingDirectory:{get:()=>dir},
-  sandboxPolicy:{overrideOf:()=> 'read-only'},agentPresets:{presetForSession:()=> 'standard'},
-  tools:{get:name=>name.startsWith('schedule_') || (name==='notify_commander'?tool:undefined),
-    register(definition){assert.equal(tool,undefined);tool=definition;return ()=>{tool=undefined}}}
+  sandboxPolicy:{overrideOf:()=> permission},agentPresets:{presetForSession:()=> 'standard'},
+  tools:{get:name=>name.startsWith('schedule_') || (name==='notify_commander'?tool:name==='notify_dispatch'?peer:undefined),
+    register(definition){
+      if(definition.name==='notify_dispatch'){
+        assert.equal(peer,undefined);peer=definition;return ()=>{peer=undefined}
+      }
+      assert.equal(definition.name,'notify_commander');
+      assert.equal(tool,undefined);tool=definition;return ()=>{tool=undefined}
+    }}
 };
 const ctx=agent.ctx={get:k=>services[k],on:(k,f)=>handlers[k]=f,effect:f=>disposers.push(f())};
 const expected=await identity(dir);
-db.prepare("UPDATE sessions SET cwd=?,ceiling='read-only',preset='standard' WHERE sid=?").run(JSON.stringify(expected),sid);
-db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?)").run(sid,slot);
+db.prepare("UPDATE sessions SET cwd=?,ceiling=?,preset='standard' WHERE sid=?").run(JSON.stringify(expected),permission,sid);
+db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?) ON CONFLICT(id) DO UPDATE SET status='ended', modified=excluded.modified").run(sid,slot);
 const api=installAutomation(ctx,'desktop','fixture');
 const start=(messages,step=1)=>handlers['agent/pre-step']({agent,messages,step},async()=>({kind:'enter',messages}));
 const finish=()=>handlers['session/event'](session,{type:'turn/end',data:{reason:{kind:'completed'}}});
 const call=(id,args)=>tool.execute(args,{agent,callId:id});
 try{
-  if(process.argv[3]==='switch'){
+  if(process.argv[3]==='scheduled'){
+    const incoming=[reminder];
+    assert.equal((await start(incoming)).kind,'enter');
+    assert.ok(tool);
+    const remind=()=>peer.execute({target_dispatch_id:'review',message:'timed reminder'},{agent,callId:'peer'});
+    assert.equal(JSON.parse(await remind()).state,'queued');
+    assert.equal(JSON.parse(await remind()).state,'queued');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM dispatch_peer_outbox').get().n,1);
+    assert.equal(await call('first',{message:'timed alert'}),'queued');
+    assert.equal(await call('first',{message:'timed alert'}),'queued');
+    finish();
+    assert.match(await call('late',{message:'late'}),/turn_ended/);
+    assert.equal(JSON.parse(await remind()).state,'blocked');
+    assert.equal((await start([user('normal')])).kind,'enter');
+    assert.equal(tool,undefined);
+    finish();
+    assert.equal(db.prepare('SELECT count(*) AS n FROM notices').get().n,1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM settings').get().n,0);
+  }else if(process.argv[3]==='switch'){
     session.seq=1;
     const direct=await start([user('from-A')]);
     assert.equal(direct.kind,'enter');
@@ -93,6 +118,7 @@ try{
     for(const header of [{origin:'subagent'},{origin:'side'},{isSeeded:true},{parentSession:'x'},{delegationDepth:1}]){
       handlers['agent/created']({agent:{ctx,session:{id:sid,header}}});
       assert.equal(tool,undefined);
+      assert.equal(peer,undefined);
     }
     const original=db.prepare("SELECT * FROM sessions WHERE sid=?").get(sid);
     db.prepare("UPDATE sessions SET host='sdk',generation='unrelated' WHERE sid=?").run(sid);

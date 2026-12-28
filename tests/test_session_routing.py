@@ -54,6 +54,76 @@ class OwnershipTests(unittest.TestCase):
     job = base.ContinueTests.job
     turns = base.ContinueTests.turns
 
+    @unittest.skipUnless(shutil.which('node'), 'requires node')
+    def test_goal_only_handover_after_one_time_grant(self):
+        import subprocess
+        import dsh_alerts
+        import dsh_automation as auto
+        import event_followup
+        sid='session-a'
+        self.parent('orig','dsh',sid)
+        with routing.connection(True) as db:
+            db.execute("""UPDATE jobs SET native_session_id=?,
+                trace=json_set(trace,'$.goal',json(?),'$.prompt_received',1) WHERE id='orig'""",
+                (sid,json.dumps(dict(id='g',phase='paused',rounds=3,limit=10))))
+        with patch.object(event_followup,'available',return_value=True):
+            with routing.connection(True) as db:
+                event_followup.install_schema(db)
+                event_followup.register_in_transaction(db,'chat','orig')
+                dsh_alerts.bind(db,'chat','orig',dict(dsh_alerts.options(notify_mode='session'),_grant=('turn','0.0.0')))
+            ticket=auto.goal_route(dict(id='orig',conversation='chat',attempt_id='create'),{})
+        def drive(ticket,resume):
+            subprocess.run(['node','--input-type=module','-e',"""
+            import {driveGoal} from './plugin/scripts/dsh-goal.mjs';
+            const ownerTicket=JSON.parse(process.argv[1]),resuming=JSON.parse(process.argv[2]);
+            const session={id:'session-a',header:{},seq:10},hooks={},services={sessions:{flush(){}}};
+            const ctx={get:k=>services[k],on(k,f){hooks[k]=f;return ()=>{};}};
+            const agent={ctx,session,whenIdle() {}};
+            const view={id:'g',phase:resuming?'paused':'active',roundsStarted:3,maxGoalRounds:10};
+            let tool;services.tools={register(def){tool=def;return ()=>{};},get(){return tool;}};
+            const event=(type,data)=>hooks['session/event'](session,{type,data});
+            const run=()=>{
+                view.phase='active';
+                event('goal/change',{goal:view,operation:resuming?'resume':'create',roundsStarted:3});
+                event('user/message',{id:'m',source:{kind:'goal',goalId:'g',round:resuming?4:3}});
+                event('turn/end',{reason:{kind:'completed'}});
+                view.phase=resuming?'complete':'paused';
+                event('goal/change',{goal:view,roundsStarted:resuming?4:3});
+            };
+            services.goals={get:()=>view,create:run,resume:run};
+            await driveGoal(ctx,agent,{ownerTicket,rounds:10,dir:process.argv[3],resume_goal:resuming?'g':null},'check',()=>{});
+            """,json.dumps(ticket),json.dumps(resume),str(self.root)],cwd=base.PLUGIN.parent,timeout=12,check=True)
+        drive(ticket,False)
+        info=dict(session_id=sid,cwd=str(self.cwd),workdir=str(self.cwd))
+        with (patch.object(dsh_native,'query',return_value=info),
+              patch.object(routing.dsh_options,'bound_folders',return_value=[self.cwd]),
+              patch.object(routing,'executable',return_value=sys.executable),
+              patch.object(event_followup,'available',return_value=True)):
+            routing.continue_dispatch('other','orig','res','/goal resume',ownership='switch',expected_owner_revision=1)
+            job=self.job('res')
+            trace=json.loads(job['trace'])
+            ticket=auto.goal_route(job, trace)
+            self.assertIsNotNone(ticket)
+            self.assertFalse(ticket['enabled'])
+            with auto.ledger() as db:
+                self.assertEqual(routes.binding(db,sid),('chat',1))
+            drive(ticket,True)
+            self.finish('res',sid)
+            with self.assertRaises(routing.ParentRevisionError):
+                routing.continue_dispatch('chat','res','stale','follow',ownership='switch',expected_owner_revision=1)
+        with self.assertRaisesRegex(ValueError,'Only the recipient'):
+            auto.request_scope('chat',dict(resume_session_id=sid,ownership='keep'))
+        with auto.ledger() as db:
+            self.assertIsNone(db.execute('SELECT sid FROM sessions').fetchone())
+            self.assertEqual(routes.binding(db,sid),('other',2))
+            self.assertFalse(auto.policy(db,'other',sid)['allowed'])
+        self.assertNotIn(sid,[s['sid'] for s in auto.panel('chat')['sessions']])
+        self.assertIn(sid,[s['sid'] for s in auto.panel('other')['sessions']])
+        with auto.ledger(True) as db:
+            with self.assertRaisesRegex(ValueError,'original conversation'):
+                auto.change(db,'chat',sid,'session','deny',auto.policy(db,'chat',sid)['stamp'])
+            auto.change(db,'other',sid,'session','deny',auto.policy(db,'other',sid)['stamp'])
+
     def rollout(self, folder=None, **meta):
         sid = str(uuid.uuid4())
         file = self.root / 'sessions' / '2026' / ('rollout-2026-10-30-' + sid + '.jsonl')
@@ -177,16 +247,21 @@ class OwnershipTests(unittest.TestCase):
                 self.assertEqual(routes.current(db,'dsh',sid),('chat',3))
             self.assertEqual(self.launches,['k','switched','back'])
 
-    def test_wrong_project_rejected_and_no_new_policy(self):
+    def test_foreign_session_wrong_workdir_rejected_and_no_new_policy(self):
         sid='session-a'
         self.parent('p','dsh',sid)
         other=self.root/'outside'
         other.mkdir()
         with patch.object(routing.dsh_options,'bound_folders',return_value=[other]), \
-                patch.object(dsh_native,'query') as inspect:
-            with self.assertRaisesRegex(ValueError,'outside'):
+                patch.object(dsh_native,'query',return_value=dict(session_id=sid,cwd=str(self.cwd),workdir=str(other))) as inspect:
+            with self.assertRaisesRegex(ValueError,'Unverified'):
                 routing.continue_dispatch('outside','p','new','prompt',dsh_model='m')
-            inspect.assert_not_called()
+            inspect.assert_called_once()
+            with self.assertRaisesRegex(ValueError,'Unverified'):
+                routing.prepare('outside','direct','prompt','',resume=sid)
+            inspect.return_value = dict(session_id='session-unused',cwd=str(self.cwd),workdir=str(self.cwd))
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                routing.prepare('outside','import','prompt','',resume='session-unused')
         self.assertIsNone(self.job('new'))
         with routing.connection() as db:
             self.assertEqual(routing.dsh_conversation_settings(db,'outside')[0],'inherit_only')
@@ -297,21 +372,57 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(self.launches,[])
 
     @patch.object(routing,'executable',return_value=sys.executable)
-    def test_folderless_project_rechecked_after_inspect(self,_):
+    def test_external_dsh_cross_project_preserves_both_routes_and_scope(self,_):
+        host,_,_=self.app_project()
+        other = self.root / 'unrelated'
+        other.mkdir()
+        host.execute("UPDATE conversation_summaries SET project_id=?, workspace_uris=? WHERE conversation_id='fresh'",
+                     (str(uuid.uuid4()), json.dumps([other.as_uri()])))
+        host.commit()
+        sid='session-elsewhere'
+        self.parent('root','dsh',sid)
+        info=dict(session_id=sid,cwd=str(self.root),workdir=str(self.cwd))
+        with patch.object(dsh_native,'query',return_value=info):
+            kept=routing.continue_dispatch('fresh','root','kept','reply',ownership='keep')
+            self.assertEqual((kept['recipient'],kept['initiated_by'],kept['owner_revision']),('chat','fresh',1))
+            self.finish('kept',sid)
+            taken=routing.prepare('fresh','taken','follow','',resume=sid,ownership='switch')
+            self.assertEqual((taken['recipient'],taken['previous_owner'],taken['owner_revision']),('fresh','chat',2))
+            self.assertEqual(taken['resume_session_id'],sid)
+            self.assertEqual(self.job('taken')['mode'],'read-only')
+            self.assertEqual(json.loads(self.job('taken')['trace'])['workspace_plan']['directory'],str(self.cwd))
+            with routing.connection() as db, self.assertRaisesRegex(ValueError, 'outside'):
+                routes.check_project(db,'fresh',self.cwd,require=True,owner='chat')
+            self.assertEqual(self.launches,['kept','taken'])
+
+    @patch.object(routing,'executable',return_value=sys.executable)
+    def test_dsh_owner_rechecked_after_inspect(self,_):
         host,_,_=self.app_project()
         sid='session-changed'
         self.parent('root','dsh',sid)
         def inspect(*args,**kwargs):
-            host.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='fresh'",
-                         (str(uuid.uuid4()),))
-            host.commit()
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET conversation='third' WHERE id='root'")
             return dict(session_id=sid,cwd=str(self.cwd),workdir=str(self.cwd))
         with patch.object(dsh_native,'query',side_effect=inspect) as native:
-            with self.assertRaisesRegex(ValueError,'outside'):
+            with self.assertRaises(routing.ParentRevisionError):
                 routing.continue_dispatch('fresh','root','changed','reply',ownership='switch')
             native.assert_called_once()
         self.assertIsNone(self.job('changed'))
         self.assertEqual(self.launches,[])
+
+    def test_bound_dsh_directory_identity_with_and_without_prior_job(self):
+        sid = 'session-bound'
+        evidence = dict(session_id=sid, workdir=str(self.cwd))
+        identity = json.dumps(dict(dir=str(self.cwd),dev='123',ino='456',git=''))
+        self.assertTrue(routes._recorded_dsh_resume(None,sid,evidence,'owner',identity))
+        self.assertFalse(routes._recorded_dsh_resume(None,sid,evidence,'owner',None))
+        prior = dict(status='completed',trace=json.dumps(dict(workdir=str(self.cwd))))
+        with self.assertRaisesRegex(ValueError,'bound DSH working directory'):
+            routes._recorded_dsh_resume(prior,sid,evidence,'owner',json.dumps(dict(dir=str(self.root))))
+        prior['trace'] = json.dumps(dict(workdir=str(self.cwd),workspace_plan=dict(directory=str(self.root))))
+        with self.assertRaisesRegex(ValueError,'recorded DSH checkout'):
+            routes._recorded_dsh_resume(prior,sid,evidence,'owner',identity)
 
     def test_folderless_app_and_cli_chats_share_only_the_matching_project(self):
         host,_,pid=self.app_project()

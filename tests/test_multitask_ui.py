@@ -309,7 +309,7 @@ async function run(){
   post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:snapshot}});
   await until(()=>doc().documentElement.dataset.route==='codex','initial route'); await pause(50);
   check(q('#multi-task-deck').hidden && !q('.chat-pane').classList.contains('is-multitask'),'single mode');
-  check(q('.compact-switcher').offsetHeight>0,'single task picker');
+  check(q('#single-heading').offsetHeight>0,'single task picker');
   const scroll=q('#chat-scroll'), feed=q('#chat-feed'), first=feed.firstElementChild;
   const out=q('.step-out');
   scroll.scrollTop=170; out.scrollTop=48;
@@ -327,17 +327,17 @@ async function run(){
   const deckTop=q('#multi-task-deck').getBoundingClientRect().top;
   scroll.scrollTop=400; check(q('#multi-task-deck').getBoundingClientRect().top===deckTop,'deck pinned'); scroll.scrollTop=170;
   check(q('.compact-switcher').offsetHeight===0,'collapsed compact switcher');
-  q('#mt-history-btn').click();
+  q('#mt-heading').click();
   check(q('#task-picker').open && q('.task-options').offsetHeight>0,'history opens');
   check(q('.task-options').getBoundingClientRect().top>=q('.mt-deck-head').getBoundingClientRect().bottom-1,'history placement');
-  check(q('#mt-history-btn svg') && !q('#mt-history-btn').textContent.includes('▾'),'history chevron');
+  check(!q('#mt-history-btn') && q('#mt-heading').getAttribute('aria-controls')==='task-picker','history chevron');
   q('#compact-scope').click();
   check(q('#compact-scope-options').matches(':popover-open'),'history scope in top layer');
   const current=q('#compact-scope-options [aria-selected="true"]');
   check(current.dataset.value==='current','current conversation selected');
   current.dispatchEvent(new panel.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   check(q('#compact-scope-options').hidden && q('#task-picker').open,'Escape closes inner menu only');
-  q('#mt-history-btn').click(); check(!q('#task-picker').open,'history closes');
+  q('#mt-heading').click(); check(!q('#task-picker').open,'history closes');
   dt.events.push({kind:'commentary',text:'DSH 正在分析'}); await refresh();
   check(card(dsh.session_id).textContent.includes('DSH 正在分析'),'live DSH activity'); reading();
   for(const [status,label] of [['completed','已完成'],['failed','执行失败'],['aborted','已中止']]){
@@ -372,7 +372,7 @@ async function run(){
   check(q('.goal-label').textContent.includes('2 / 5'),'goal progress');
   check(!q('.round-pair [data-copy-session],.round-pair [data-export-session],.round-pair [data-export-all],.turn-tools'),'no session actions in turns');
   check(q('#more-menu [data-export-all]') && !q('#menu-export-all').hidden,'global export menu');
-  q('#mt-history-btn').click();
+  q('#mt-heading').click();
   q('#task-options [data-more-session="'+dsh.session_id+'"]').click();
   check(!q('#conversation-menu [data-copy-session]').hidden && !q('#conversation-menu [role=separator]').hidden,'history actions');
   q('#conversation-menu [data-export-session]').click();
@@ -426,12 +426,12 @@ async function run(){
   check(qa('.mt-card').length===2,'completed wave');
   check(!q('#multi-deck-list').hidden, 'keep aborted task visible');
   dt.status=dsh.status='completed'; await refresh();
-  check(q('#multi-deck-list').hidden, 'completed tasks folded');
+  check(!q('#multi-deck-list').hidden, 'completed tasks remain accessible');
   q('#mt-heading').click();
-  check(!q('#multi-deck-list').hidden,'reopen completed tasks');
+  check(q('#task-picker').open && !q('#multi-deck-list').hidden,'history leaves deck visible');
   q('#mt-heading').click();await refresh();
-  check(q('#multi-deck-list').hidden,'preserve folded deck on refresh');
-  q('#mt-heading').click();
+  check(!q('#task-picker').open && !q('#multi-deck-list').hidden,'preserve visible deck on refresh');
+  if(q('#mt-expand-btn').getAttribute('aria-expanded')==='true')q('#mt-expand-btn').click();
   dt.status=dsh.status='aborted'; await refresh();
   card(codex.session_id).click();
   for(const detail of qa('#chat-feed details')) detail.open=true;
@@ -461,7 +461,15 @@ async function run(){
   check(list.clientHeight<=36 && qa('.mt-card').filter(c=>c.offsetHeight).length===1,'compact list');
   expand.click();
   check(deck.classList.contains('is-deck-expanded') && expand.getAttribute('aria-expanded')==='true' &&
-    expand.textContent==='收起' && list.clientHeight>212,'expand');
+    expand.textContent==='收起','expand');
+  // The divider allocates a share of the available feed height. Font metrics
+  // and native scrollbars change that height between platforms.
+  await until(()=>list.clientHeight>=qa('.mt-card')[2].getBoundingClientRect().bottom-
+    qa('.mt-card')[0].getBoundingClientRect().top && list.scrollHeight>list.clientHeight,'three full task rows');
+  list.scrollTop=list.scrollHeight;
+  check(list.scrollTop>0 && list.lastElementChild.getBoundingClientRect().bottom<=
+    list.getBoundingClientRect().bottom+1,'last task reachable');
+  list.scrollTop=0;
   await refresh();
   check(deck.classList.contains('is-deck-expanded'),'expanded across polls');
   expand.click();
@@ -496,7 +504,7 @@ async function run(){
   right.status=right.turns[0].status='completed'; await refresh();
   menuFor('right','side-list'); check(stop.disabled && !del.disabled,'finished row allows delete only');
   menu.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-  panel.style.width='340px'; await pause(40); q('#mt-history-btn').click();
+  panel.style.width='340px'; await pause(40); q('#mt-heading').click();
   menuFor('left','task-options');
   check(!stop.disabled && !menu.hidden,'compact Codex menu');
   stop.click(); check(stops.length===1 && stop.textContent.includes('确认中止本单'),'confirm scoped Codex stop');

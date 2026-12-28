@@ -233,7 +233,19 @@ export function apply(ctx) {
                     registry = json.loads((dsh_groups.home() / "storages/workspace.json").read_text("utf8"))
                     groups = [group for group in registry["tables"]["workspaces"].values() if session in group["sessionIds"]]
                     self.assertEqual([g["title"] for g in groups], ["派单校验 🌲"])
-                    self.assertTrue(project.samefile(groups[0]["path"]))
+                    group = groups[0]
+                    if "defaultEnvironmentId" in group:
+                        env = registry["tables"]["environments"][group["defaultEnvironmentId"]]
+                        primary = env["resources"][0]
+                        self.assertEqual(primary["kind"], "dir")
+                        directory = primary["path"]
+                    else:
+                        directory = group["path"]
+                    self.assertTrue(project.samefile(directory))
+                    import dsh_options
+                    listed = next(g for g in dsh_options.groups() if g["id"] == wid)
+                    self.assertEqual(listed["title"], group["title"])
+                    self.assertTrue(project.samefile(listed["path"]))
                     self.assertIn(second, groups[0]["sessionIds"], stderr.decode("utf8", "replace"))
                     self.assertEqual(list(pending.glob("*.json")), [])
             finally:

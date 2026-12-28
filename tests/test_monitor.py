@@ -823,7 +823,7 @@ class MonitorTests(unittest.TestCase):
                 server = load('monitor_server', ROOT/'plugin/server.py')
                 implementation = (sys.modules['mcp.server.fastmcp'].FastMCP if sdk == 'fastmcp'
                                   else sys.modules[sdk].MCPServer)
-                self.assertIs(type(server.mcp), implementation)
+                self.assertIs(type(server.mcp).__base__, implementation)
                 self.assertEqual(server.mcp.name, 'antigravity-codex-monitor')
                 self.assertIn('conversation_id', server.mcp.instructions)
                 title, description, meta = server.mcp.tools['open_codex_monitor']
@@ -855,7 +855,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 46)
+        self.assertEqual(len(tools), 49)
         control = next(t for t in tools if t.name=="control_dsh_watch")
         self.assertEqual(control.model_dump(by_alias=True)["_meta"]["ui"]["visibility"],["app"])
         by_name = {t.name: t.model_dump(by_alias=True)["inputSchema"]["properties"] for t in tools}
@@ -1382,6 +1382,16 @@ if sys.argv[1] != 'child':
         self.assertTrue(latest["answer_items"][0]["values"][0].endswith("…"))
         self.assertEqual(turn["question_replies"], replies[turn["omitted_question_replies"]:-1])
 
+    def test_oversize_titles_fall_back_to_full_ids(self):
+        server = self.load_server()
+        state = dict(chat_titles={"owner-123": "长标题"*1000}, sessions=[dict(session_id="s",turns=[
+            dict(session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe")])])
+        small = server._fit_state(state, 1200)
+        self.assertNotIn("chat_titles",small)
+        self.assertLessEqual(server._payload_size(small),1200)
+        self.assertEqual(small["sessions"][0]["turns"][0],dict(
+            session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe"))
+
     def test_compaction_preserves_target_turn_and_final_utf8_budget(self):
         start, resume = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         huge = '测🙂\ud800' * 140_000
@@ -1471,6 +1481,7 @@ if sys.argv[1] != 'child':
             config = json.loads((target/'mcp_config.json').read_text(encoding='utf-8'))
             self.assertEqual(config['mcpServers'], {'monitor': {
                 'command':sys.executable, 'args':['${PLUGIN_ROOT}/server.py'],
+                'tools': {name: {'eager': True} for name in installer.DIRECT_TOOLS},
             }})
             self.assertEqual((target/'LICENSE').read_bytes(), (ROOT/'LICENSE').read_bytes())
             config['mcpServers']['monitor'].update(env={'EXAMPLE_SETTING':'v'}, args=['${PLUGIN_ROOT}/server.py', '--enable-http'])
@@ -1479,8 +1490,8 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["export_monitor_logs","configure_dsh_project","copy_dsh_project_memory","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_omp_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context","compact_dsh_context","approve_dsh_action"]
-            tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
+            panel_names = ["monitor_goal_history","monitor_subagents","control_dsh_watch","control_dsh_approvals","export_monitor_logs","configure_dsh_project","copy_dsh_project_memory","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_omp_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context","compact_dsh_context","approve_dsh_action"]
+            tools = [{"name": name} for name in ("notify_conversation","respond_to_dsh_delegation","open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
                      "list_codex_sessions", "list_dsh_sessions", "read_dsh_session", "list_dsh_workspaces", "manage_dsh_workspace",
@@ -1625,6 +1636,7 @@ for line in sys.stdin:
             installer.install(args)
             probe.assert_called_once_with(previous)
             check_reader.assert_called_once_with(previous)
+        config['mcpServers']['monitor']['tools'] = {name: {'eager': True} for name in installer.DIRECT_TOOLS}
         self.assertEqual(json.loads((target/'mcp_config.json').read_bytes()), config)
         self.assertEqual((target/'workspace-names.json').read_bytes(), policy)
 
@@ -1656,7 +1668,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.11')
+        self.assertEqual(manifest['version'],'2.8.13')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1949,7 +1961,8 @@ const source = fs.readFileSync('app.ts', 'utf8');
 const start = source.indexOf('function esc(');
 const end = source.indexOf('function applyIncoming(');
 const historyView = source.slice(source.indexOf('const nativeHistory ='),source.indexOf('async function readNativePage('));
-const ownerView = source.slice(source.indexOf('function ownerLabel('),source.indexOf('function wireOwnerFields('));
+const ownerView = source.slice(source.indexOf('function ownerLabel('),source.indexOf('function wireOwnerFields(')) +
+  source.slice(source.indexOf('function displayOwner('),source.indexOf('function panelConversation('));
 const { code } = transformSync(source.slice(start, end)+historyView+ownerView, { loader: 'ts' });
 const languageModule = require('esbuild').buildSync({entryPoints:['language.ts'], bundle:true,
   format:'iife', globalName:'languageModule', write:false}).outputFiles[0].text;
@@ -1957,9 +1970,10 @@ const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bu
   format:'iife', globalName:'syntax', write:false}).outputFiles[0].text;
 const feed = {querySelectorAll: () => []};
 const context = {
+  bindChildren() {},
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
-  app: null, refreshConversationMenu: undefined, stopFeedback: new Map(), expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
+  app: null, browseOwner: "", allHistory: false, hostConversation: "", refreshConversationMenu: undefined, stopFeedback: new Map(), expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };

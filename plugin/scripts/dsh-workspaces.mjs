@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from 'n
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { workspaceDirectory } from './dsh-management.mjs';
 
 async function rememberTitle(pending, workspace) {
   const names = join(dirname(pending), 'names');
@@ -100,7 +101,15 @@ async function drain(ctx, pending, failures, changed) {
       // DSH is the sole authority for membership, even on old queued
       // registrations whose desired group differs from the real header.
       const path = await realpath(req.native_origin || summary.cwd || cwd);
-      const current = await registry.resolveByPath(path);
+      // On 0.4 the directory is not a unique workspace key. Respect an
+      // existing membership first, then the explicitly selected workspace.
+      let current = registry.environments && registry.resolveBySession(session);
+      if (!current && registry.environments && req.target) {
+        const selected = registry.get(req.target);
+        if (workspaceDirectory(registry, selected) === path) current = selected;
+        else if (!req.resume) throw Error('Selected DSH workspace changed');
+      }
+      current ||= await registry.resolveByPath(path);
       const workspace = current || await registry.create(path, req.group === 'project' ? basename(path) : title);
       if (!current && workspace.title === title) await rememberTitle(pending, workspace);
       if (!workspace.sessionIds.includes(session)) await workspace.attachSession(session);

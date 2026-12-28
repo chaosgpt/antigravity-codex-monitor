@@ -1,7 +1,7 @@
 import { convertSchedule } from '../dsh-upgrade.mjs';
 import { scheduleCapable } from '../dsh-alerts.mjs';
 import { installAutomation } from '../dsh-automation.mjs';
-import { control } from '../dsh-management.mjs';
+import { canMoveHistory, control } from '../dsh-management.mjs';
 import { catalog } from '../dsh-catalog.mjs';
 import { watchSessions } from './sync.mjs';
 import { createServer } from 'node:net';
@@ -11,7 +11,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home, capabilities, installGuard, publish, runNative } from '../dsh-session.mjs';
 
-export async function startBridge(ctx, role='desktop') {
+export async function startBridge(ctx, role='desktop', run=runNative) {
   if (!ctx.on || !ctx.get?.('agents') || !ctx.get('agentPresets') || !ctx.get('workingDirectory')) return;
   installGuard(ctx);
   await watchSessions(ctx,role);
@@ -71,6 +71,7 @@ export async function startBridge(ctx, role='desktop') {
         req.action === 'convertSchedule' ? convertSchedule(ctx,role,automation,req).then(data=>send({type:'result',data})) :
         req.action === 'sessionWriter' ? Promise.resolve().then(()=>send({type:'result',data:{
           attached:!!ctx.get('agents').get(req.sid),instance}})) :
+        req.action === 'stopScheduleTurn' ? Promise.resolve().then(()=>send({type:'result',data:automation.stopScheduleTurn(req)})) :
         req.action === 'schedulePeer' ? automation.peer(req).then(data=>send({type:'result',data})) :
         req.action === 'automationReview' ? automation.review(req).then(data=>send({type:'result',data})) :
         req.action === 'automationEdit' ? automation.edit(req) : req.action === 'models'
@@ -81,7 +82,7 @@ export async function startBridge(ctx, role='desktop') {
             }).then((rows) => send({ type: 'models', rows }))
           : ['sessions', 'read', 'inspect', 'workspace'].includes(req.action)
             ? control(ctx, req, controller.signal).then((data) => send({ type: 'result', data }))
-            : runNative(ctx, req, send, controller.signal);
+            : run(ctx, req, send, controller.signal);
       action
         .then(
           () => send({ type: 'closed', ok: true }),
@@ -96,10 +97,15 @@ export async function startBridge(ctx, role='desktop') {
   const caps = await capabilities(ctx);
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const provider = ctx.get('sessionPersistence');
-  const nativeMove = typeof provider?.locate === 'function' &&
-    typeof provider?.acquireWriteLease === 'function' &&
-    typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
-  const info = { ...caps, sessionSync:2, sessionOwnership:1, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  const nativeMove = canMoveHistory(provider, ctx.get('workspaceRegistry'));
+  const info = { ...caps, sessionSync:2, sessionOwnership:1, goalReports:1, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  info.scheduleStop = 1;
+  // The process registered by the SDK may be a child of a CLI shim. The
+  // startup id only correlates launches; callers must still authenticate.
+  if (role === 'sdk') {
+    info.pid = process.pid;
+    if (/^[0-9a-f]{32}$/.test(process.env.AGCM_SDK_START || '')) info.startId = process.env.AGCM_SDK_START;
+  }
   // Report the generation that actually started, even if a later installer
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));

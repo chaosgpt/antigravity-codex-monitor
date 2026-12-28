@@ -50,7 +50,7 @@ jobs:
         working-directory: ui-src
       - run: git diff --exit-code -- plugin/ui/app.html
       - name: Require the browser tests on macOS
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2811'
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813')
         run: |
           if ! PYTHONPATH=tests python -c 'from test_multitask_ui import chromium; assert chromium()'; then
             export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
@@ -74,7 +74,7 @@ jobs:
           python install.py uninstall --target-dir "$target"
 
   native:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2811'
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813')
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +107,12 @@ jobs:
       - name: Check a returning desktop during slow history recovery
         if: success() || failure()
         run: python -u tests/native_schedule_return.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+      - name: Verify native subagent inboxes and Goal reports
+        if: success() || failure()
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/native-ci/node_modules/.bin:$PATH"
+          python -u tests/native_children.py
+          python -u tests/native_goal_reports.py
       - name: Verify private approvals and explicit denial
         if: success() || failure()
         run: |
@@ -121,6 +127,7 @@ jobs:
           for pair in "desktop ptc" "sdk standard"; do
             python -u tests/native_2811.py "$cli" transfer $pair || fail=1
             python -u tests/native_2811.py "$cli" inflight $pair || fail=1
+            python -u tests/native_2811.py "$cli" busy $pair || fail=1
             python -u tests/native_2811.py "$cli" targets $pair || fail=1
             python -u tests/native_sync.py "$cli" $pair 2 || fail=1
             python -u tests/native_notices.py "$cli" $pair || fail=1
@@ -138,6 +145,8 @@ jobs:
           python -c 'import test_codex_resume_model as c; assert c.executables.executable("codex")'
           python -m unittest -v test_codex_resume_model
           python -u native_codex_route.py
+          python -u native_codex_children.py
+          python -u native_workspaces.py
       - name: Run the DSH-dependent regressions with a loopback provider
         if: success() || failure()
         working-directory: tests
@@ -148,3 +157,60 @@ jobs:
             test_issue42_dsh_controls.Issue42ControlsTests.test_real_dsh_subagent_toggle_and_live_steer \
             test_issue86.NativeTransfer \
             test_v284.NativeGoals test_v285.DshNative
+
+  candidate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2813'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.macos_runner == 'macos-26-intel' && '["macos-26-intel"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      DSH_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - name: Install pinned test dependencies
+        run: |
+          python -m pip install --require-hashes -r .github/requirements-ci.txt
+          npm ci --prefix .github/native-ci --ignore-scripts --no-audit --no-fund
+          node -p "require('node:path').resolve('.github/native-ci/node_modules/.bin')" >> "$GITHUB_PATH"
+      - name: Verify 2.8.12 upgrade, rollback and reinstall from the candidate ZIP
+        run: |
+          python scripts/package_release.py HEAD "$RUNNER_TEMP/packages"
+          python -u tests/upgrade_2813.py "$RUNNER_TEMP/packages/antigravity-codex-monitor-v2.8.13.zip"
+      - name: Check concurrent SDK startup and replay protection
+        if: success() || failure()
+        run: python -u tests/native_issue122.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+      - name: Check encoded MCP requests and cross-project session ownership
+        if: success() || failure()
+        run: |
+          python -u tests/native_mcp_input.py
+          python -u tests/native_mcp_dispatch.py
+          python -u tests/native_issue120.py
+      - name: Verify worker notifications with loopback providers
+        if: success() || failure()
+        run: python -u tests/native_issue121.py
+      - name: Verify scheduled notifications and single-turn cancellation
+        if: success() || failure()
+        run: |
+          cli=.github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+          for role in sdk desktop; do
+            python -u tests/native_peer_schedule.py "$cli" "$role" standard
+            python -u tests/native_schedule_stop.py "$cli" "$role" standard
+          done

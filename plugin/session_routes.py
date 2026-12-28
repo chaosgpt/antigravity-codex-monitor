@@ -101,24 +101,45 @@ def codex_session(sid, cwd):
     return item
 
 
+# Opening a session is not evidence that the executor processed the prompt.
+_ACCEPTED = """(status='completed' OR json_extract(trace,'$.prompt_received')=1
+    OR native_turn_id IS NOT NULL OR json_extract(trace,'$.dsh_delivery') IN ('accepted','finished')
+    OR (status<>'running' AND json_extract(trace,'$.initiated_by') IS NULL))"""
+
+
 def latest(db, executor, sid):
     if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 9:
         return None
-    # Opening a session is not evidence that the executor processed the prompt.
-    return db.execute("""SELECT * FROM jobs WHERE executor=? AND started IS NOT NULL
-        AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)
-        AND (status='completed' OR json_extract(trace,'$.prompt_received')=1
-            OR native_turn_id IS NOT NULL OR json_extract(trace,'$.dsh_delivery') IN ('accepted','finished')
-            OR (status<>'running' AND json_extract(trace,'$.initiated_by') IS NULL))
+    return db.execute(f"""SELECT * FROM jobs WHERE executor=? AND started IS NOT NULL
+        AND (native_session_id=? OR json_extract(trace,'$.session_id')=?) AND {_ACCEPTED}
         ORDER BY started DESC,rowid DESC LIMIT 1""", (executor,sid,sid)).fetchone()
 
 
+def bound_sessions(ledger):
+    """A Goal can own a session without ever starting the ordinary scheduler."""
+    source = """SELECT sid,owner FROM sessions
+                WHERE profile=(SELECT value FROM metadata WHERE key='instance')"""
+    if ledger.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+        source += """ UNION ALL SELECT sid,owner FROM goal_bindings g
+                       WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.sid=g.sid)"""
+    return source
+
+
+def bindings(ledger, sid=None):
+    if ledger is None:
+        return
+    sql = """SELECT sid,owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
+             FROM (""" + bound_sessions(ledger) + ")"
+    if sid is not None:
+        sql += " WHERE sid=?"
+    for session, owner, version in ledger.execute(sql, () if sid is None else (sid,)):
+        yield session, owner, int(version)
+
+
 def binding(ledger, sid):
-    if ledger is not None:
-        row = ledger.execute("""SELECT owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
-            FROM sessions WHERE sid=? AND profile=(SELECT value FROM metadata WHERE key='instance')""",(sid,)).fetchone()
-        if row:
-            return row[0], int(row[1])
+    if sid:
+        for _, owner, version in bindings(ledger, sid):
+            return owner, version
     return "", 0
 
 
@@ -216,6 +237,46 @@ def choice(value):
     return value or "switch"
 
 
+def resume_stamp(prior, binding):
+    """Pin both ledgers across a slow native lookup."""
+    if not prior:
+        return (None,) + binding
+    trace = json.loads(prior["trace"])
+    return (prior["id"], prior["attempt_id"], prior["conversation"], prior["status"],
+            trace.get("owner_revision", 1), trace.get("workdir"), trace.get("workspace_plan")) + binding
+
+
+def _recorded_dsh_resume(prior, sid, evidence, bound, bound_cwd):
+    """Only explicitly inspected Monitor sessions can cross a project boundary."""
+    if evidence.get("session_id") != sid:
+        raise ValueError("Unverified DSH session")
+    directory = _directory(evidence["workdir"])
+    if bound_cwd:
+        # Native automation records identity(dir), not just a path. Older
+        # ledgers can contain a plain path. The native bridge validates dev/ino.
+        if bound_cwd.lstrip().startswith("{"):
+            bound_cwd = json.loads(bound_cwd).get("dir")
+        if not bound_cwd or Path(bound_cwd) != directory or _directory(bound_cwd) != directory:
+            raise ValueError("The bound DSH working directory changed.")
+    if prior is None:
+        return bool(bound and bound_cwd)
+    trace = json.loads(prior["trace"])
+    if trace.get("handoff_from") == sid:
+        raise ValueError("The DSH session has moved. Select its current session ID.")
+    if not (bound or prior["status"] == "completed" or prior["native_turn_id"]
+            or trace.get("prompt_received") or trace.get("dsh_delivery") in ("accepted", "finished")):
+        return False
+    if _directory(trace.get("workdir")) != directory:
+        raise ValueError("Unverified DSH working directory")
+    if trace.get("workspace_plan"):
+        import dispatch_workspace as workspace
+        plan = workspace.WorkspacePlan.from_record(trace["workspace_plan"])
+        if plan.directory != directory:
+            raise ValueError("The recorded DSH checkout changed.")
+        workspace.check_plan(plan)
+    return True
+
+
 def decision(db, initiator, executor, sid, ownership, expected, origin, *, parent="", evidence=None):
     import routing
     import dsh_automation
@@ -224,6 +285,9 @@ def decision(db, initiator, executor, sid, ownership, expected, origin, *, paren
         with dsh_automation.ledger() as ledger:
             owner, version = current(db, executor, sid, ledger)
             bound, bound_version = binding(ledger, sid)
+            bound_cwd = ledger.execute("""SELECT cwd FROM sessions WHERE sid=? AND owner=?
+                    AND profile=(SELECT value FROM metadata WHERE key='instance')""",
+                    (sid,bound)).fetchone() if bound else None
     else:
         owner, version = current(db, executor, sid)
         bound, bound_version = "", 0
@@ -233,10 +297,16 @@ def decision(db, initiator, executor, sid, ownership, expected, origin, *, paren
     if other and origin == "panel" and (ownership is None or expected is None):
         raise routing.ParentRevisionError("Choose whether to switch ownership or keep the current recipient.")
     prior = latest(db, executor, sid)
+    recorded = False
     if other or evidence:
         if not evidence:
             raise ValueError("Refresh and verify this native session before resuming.")
-        check_project(db, initiator, evidence["workdir"], prior, require=other, owner=owner)
+        if executor == "dsh" and evidence.get("stamp"):
+            if evidence["stamp"] != resume_stamp(prior, (bound, bound_version)):
+                raise routing.ParentRevisionError("DSH session changed during inspection. Refresh and choose again.")
+            recorded = _recorded_dsh_resume(prior, sid, evidence, bound, bound_cwd and bound_cwd[0])
+        if not recorded:
+            check_project(db, initiator, evidence["workdir"], prior, require=other, owner=owner)
     receiver = owner if how == "keep" and owner else initiator
     route = dict(initiated_by=initiator, ownership=how, previous_owner=owner, recipient=receiver,
                  owner_revision=version+int(owner!=receiver), expected_owner_revision=version,
@@ -244,6 +314,8 @@ def decision(db, initiator, executor, sid, ownership, expected, origin, *, paren
                  bound_owner=bound, bound_version=bound_version)
     if evidence:
         route["verified_directory"] = evidence["workdir"]
+        if recorded:
+            route["recorded_dsh_resume"] = True
         if evidence.get("warning"):
             route["session_warning"] = evidence["warning"]
     return route
@@ -288,6 +360,10 @@ def annotated(executor, result):
     with routing.connection() as db, dsh_automation.ledger() as ledger:
         for row in result.get("sessions",[]):
             row["session_owner"], row["owner_revision"] = current(db,executor,row["session_id"],ledger)
+    titles = chat_titles(result)
+    for row in result.get("sessions", []):
+        if row.get("session_owner") in titles:
+            row["owner_title"] = titles[row["session_owner"]]
     return result
 
 
@@ -348,3 +424,101 @@ def web_owner(data):
                         if peer in members and members[peer][1].lower() == project.lower():
                             return owner
     raise ValueError("Refresh the browser panel and select the initiating chat")
+
+
+def title_stamp():
+    from workspace_names import summary_db
+    stamps = []
+    root = Path.home()/".gemini"
+    cli = root/"antigravity-cli/conversation_summaries.db"
+    sources = [summary_db(), Path(str(summary_db())+"-wal"), cli, Path(str(cli)+"-wal")]
+    try:
+        sources.extend(sorted(p for p in (root/"config/projects").glob("*.json") if UUID.fullmatch(p.stem)))
+    except OSError:
+        pass
+    for path in sources:
+        try:
+            st = path.stat()
+            stamps.append((st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            stamps.append(None)
+    return stamps
+
+
+def history_owners(db, keys):
+    """The same accepted native heads as current(), after applying active ledger bindings."""
+    owners = {}
+    for executor in ("codex", "dsh", "omp"):
+        ids = sorted(sid for kind, sid in keys if kind == executor and sid)
+        for start in range(0, len(ids), 300):
+            batch = ids[start:start+300]
+            slots = ",".join("?" for _ in batch)
+            rows = db.execute(f"""SELECT native_session_id,json_extract(trace,'$.session_id'),conversation,
+                coalesce(json_extract(trace,'$.owner_revision'),1) FROM jobs
+                WHERE executor=? AND started IS NOT NULL AND (native_session_id IN ({slots})
+                OR json_extract(trace,'$.session_id') IN ({slots})) AND {_ACCEPTED}
+                ORDER BY started DESC,rowid DESC""", (executor, *batch, *batch))
+            for native, recorded, cid, revision in rows:
+                for sid in (native, recorded):
+                    if (executor, sid) in keys:
+                        owners.setdefault((executor, sid), (cid, int(revision)))
+    return owners
+
+
+def history_projects(state):
+    """Project labels are for grouping only. Never infer membership from a checkout."""
+    owners = {s.get("conversation_id") for s in state.get("sessions", [])}
+    owners.update(t.get("session_owner") for s in state.get("sessions", []) for t in s.get("turns", []))
+    owners.discard(None)
+    owners.discard("")
+    projects, labels = {}, {}
+    if owners:
+        for cid, (_, pid) in _project_chats(*sorted(owners)).items():
+            if pid not in labels:
+                title = ""
+                try:
+                    data = json.loads((Path.home()/".gemini/config/projects"/(pid+".json")).read_bytes())
+                    if str(data.get("id", pid)).lower() == pid.lower():
+                        title = data.get("name") or data.get("title") or data.get("displayName") or ""
+                except (OSError, ValueError, AttributeError):
+                    pass
+                labels[pid] = {"id": pid.lower(), "name": " ".join(title.split())[:120] if isinstance(title, str) else ""}
+            projects[cid] = labels[pid]
+    return projects
+
+
+def chat_titles(state):
+    """Only fetch titles for visible routes. Never include a fallback prompt."""
+    from contextlib import closing
+    import sqlite3
+    from workspace_names import summary_db
+    ids = set(state.get("chat_tokens", {}))
+    ids.add(state.get("conversation_id"))
+    for session in state.get("sessions", []):
+        for row in [session, *session.get("turns", [])]:
+            ids.update(row.get(k) for k in ("conversation_id", "session_owner", "initiated_by"))
+            workspace = row.get("workspace") or {}
+            ids.update(peer.get("conversation_id") for peer in
+                       (workspace.get("active") or workspace.get("related") or []))
+    ids = sorted(x for x in ids if isinstance(x, str) and x)
+    if not ids:
+        return {}
+    try:
+        titles = {}
+        for database in (summary_db(), Path.home()/".gemini/antigravity-cli/conversation_summaries.db"):
+            if len(titles) == len(ids) or not database.is_file():
+                continue
+            try:
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                    db.text_factory = lambda b: b.decode("utf-8", "replace")
+                    for start in range(0, len(ids), 300):
+                        group = ids[start:start+300]
+                        marks = ",".join("?" for _ in group)
+                        for key, title in db.execute(f"SELECT conversation_id,title FROM conversation_summaries WHERE conversation_id IN ({marks})", group):
+                            if isinstance(title, str) and title.strip():
+                                titles.setdefault(key, " ".join(title.split())[:512])
+            except sqlite3.Error:
+                continue
+        return titles
+    except (sqlite3.Error, OSError, ValueError):
+        return {}

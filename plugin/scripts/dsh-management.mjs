@@ -4,6 +4,21 @@ import { isAbsolute } from 'node:path';
 const root = (h) => h && /^session-[\w-]{1,128}$/.test(h.id) && h.origin !== 'subagent' &&
   h.origin !== 'side' && typeof h.cwd === 'string' && isAbsolute(h.cwd);
 
+export function workspaceDirectory(registry, workspace) {
+  if (!workspace) return;
+  return 'defaultEnvironmentId' in workspace
+    ? registry.environments?.mainDirectory(workspace.defaultEnvironmentId)
+    : workspace.path;
+}
+
+export function canMoveHistory(provider, registry) {
+  if (typeof provider?.locate !== 'function' || typeof provider.acquireWriteLease !== 'function') return false;
+  // The plural method also exists in 0.3, where a cwd index is required.
+  if (registry?.environments) return typeof registry.environments.mainDirectory === 'function' &&
+    typeof registry.indexHeaders === 'function' && typeof registry.resolveBySession === 'function';
+  return typeof registry?.indexHeader === 'function';
+}
+
 function info(h) {
   return { session_id: h.id, cwd: h.cwd, created_at: h.createdAt, agent: h.agentPreset };
 }
@@ -41,7 +56,7 @@ async function workspace(ctx, req, signal) {
     if (!target || target.title !== req.previous) throw Error('Workspace changed. Refresh and retry.');
     await target.setTitle(title);
   } else throw Error('Unknown workspace operation');
-  return { id: target.id, title: target.title, path: target.path };
+  return { id: target.id, title: target.title, path: workspaceDirectory(registry, target) };
 }
 
 // Keep reads independent of agent activation, including for compressed and SQLite sessions.
@@ -71,6 +86,11 @@ export async function control(ctx, req, signal) {
   try {
     if (!root(obs.header) || obs.header.id !== req.session) throw Error('Invalid native DSH root');
     const result = info(obs.header);
+    if (req.action === 'read' && req.childRequest) {
+      const { readChildren } = await import('./dsh-children.mjs');
+      const branches = await readChildren(ctx,obs,req.childRequest,req.until,signal);
+      return { ...result, branches, childRequest:req.childRequest };
+    }
     let cwd = result.cwd;
     const messages = [];
     let count = 0, remaining = 32000, next = null;

@@ -1258,9 +1258,43 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     return state
 
 
-def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False):
-    routing.reap_interrupted(conversation)
-    recover_launchers()
+def session_detail(sid, did, executor, conversation="", *, max_bytes=MAX_PAYLOAD_BYTES):
+    """Hydrate one known row. Do not rebuild either the deck or search results."""
+    if not routing.is_identity(sid) or executor not in ("codex", "dsh", "omp"):
+        raise ValueError("Missing focused session")
+    if conversation:
+        routing.identity(conversation)
+    if did:
+        routing.identity(did)
+    launches, threads = [], []
+    if executor == "codex":
+        recent = routing.native_launches(conversation, "", -1, session_id=sid)
+        by_id = {d["dispatch_id"]: d for d in recent}
+        # Retain the launcher token on active turns, but prefer the native binding.
+        for item in _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat()):
+            if item.get("session_id") == sid or item.get("dispatch_id") in by_id:
+                entry = dict(item)
+                native = by_id.get(item.get("dispatch_id"))
+                if native:
+                    entry.update({k: native[k] for k in ("session_id", "registered_sid", "native_turn_id") if native.get(k)})
+                by_id[item.get("dispatch_id")] = entry
+        launches = list(by_id.values())
+        threads, _ = _collect_exec_threads(0, {sid}, scan_sessions=False, owned=owned_rollouts(recent))
+    # A limit of zero asks merge_sessions to read only explicit identifiers and
+    # siblings on that native session. Preserve the conversation filter on scoped reads.
+    state = _build_state(1, sid, did, conversation, "", selection=(threads, {did or sid}, launches, 0), detail=True)
+    state["sessions"] = [s for s in state["sessions"] if s["session_id"] == sid
+                         and (s.get("executor") or "codex") == executor
+                         and (not did or did in s.get("dispatch_ids", []))]
+    state["pending_questions"] = []
+    state.update(detail_only=True, changed=True)
+    return _fit_state(state, max_bytes, sid, did)
+
+
+def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False, detail=False):
+    if not detail:
+        routing.reap_interrupted(conversation)
+        recover_launchers()
     query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
     dispatches = list(selection[2]) if selection is not None else load_dispatches()
@@ -1286,7 +1320,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
                 entry["native_turn_id"] = record["native_turn_id"]
     target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
     legacy = legacy_dispatch.conversation_launches(conversation) if conversation else None
-    if conversation:
+    if conversation and not detail:
         with routing.connection() as db:
             own_ids = {row[0] for row in db.execute("SELECT id FROM jobs WHERE conversation=?", (conversation,))} if db else set()
         own_ids.update(item.dispatch for item in legacy)
@@ -1307,8 +1341,10 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
     sessions = []
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
-    # Validate the current source before incorporating snapshots parsed for history.
-    latest_codex_quota()
+    # The quota is part of the list, not the detail. Do not open other rollouts
+    # while loading a single row, even on a cold cache.
+    if not detail:
+        latest_codex_quota()
 
     desktop_sessions = set()
     desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
@@ -1523,13 +1559,14 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         if sid:
             by_sid[sid] = session
 
-    if historical_results:
+    if historical_results and not detail:
         dispatch_log.recover(DISPATCH_LOG, historical=historical_results)
     if conversation:
         legacy_dispatch.attach(sessions, legacy)
     requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
     routing.merge_sessions(sessions, 0 if selection is not None else job_limit, requested, repo_identity, fmt_ts,
-                           conversation, summary_only=bool(query), resolve_continuations=not query)
+                           conversation, summary_only=bool(query), resolve_continuations=not query,
+                           preview_focus=include_session_id if preview_history and not include_dispatch_id and not query else "")
     # Native terminal events and durable job results take precedence over launcher exits.
     for session, turn, ended_at in completed_launchers:
         if turn["status"] not in ("running", "unverified"):
@@ -1609,6 +1646,16 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
                            status="running" if any(t.get("dsh_external_running") for t in owned) else last["status"],
                            dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
         session["direction"] = session["turns"][-1]["direction"]
+        if any(t.get("history_preview") for t in session["turns"]):
+            for turn in session["turns"]:
+                turn.pop("history_preview", None)
+            session["history_preview"] = True
+        # Preserve the historical conversation on every turn. The current
+        # manager is a display key only, never a replacement for a write scope.
+        last = session["turns"][-1]
+        owner = last.get("session_owner") or last.get("conversation_id") or session.get("conversation_id")
+        if owner:
+            session["display_owner"] = owner
         session["model"] = next((t.get("model", "") for t in reversed(session["turns"]) if t.get("model")), "")
         visible_sessions.append(session)
     sessions = visible_sessions
@@ -1637,15 +1684,15 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         hydrated = build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
                                selection=(hits, dids, relevant, latest_omitted_ms), preview_history=preview_history)
         return hydrated
-    quota = latest_codex_quota()
-    workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
+    quota = None if detail else latest_codex_quota()
+    workspace_names.apply_titles(visible, sync=not detail and os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
         "codex_quota": quota,
         "sessions": visible,
-        "pending_questions": pending_question_notices(visible, conversation),
+        "pending_questions": [] if detail else pending_question_notices(visible, conversation),
     }
 
 
@@ -1679,15 +1726,31 @@ def pending_question_notices(sessions, conversation=""):
     return notices
 
 
+def page_history(state, page, limit, session_id="", dispatch_id=""):
+    """Keep page membership separate from pinned detail and deck-only items."""
+    rows = state["sessions"]
+    start = page * limit
+    end = start + limit
+    visible = rows[start:end]
+    state["history_page"] = page
+    state["history_more"] = len(rows) > end
+    state["history_keys"] = [(r.get("executor") or "codex", r.get("conversation_id") or "", r["session_id"])
+                             for r in visible]
+    state["history_session_ids"] = [r["session_id"] for r in visible]
+    state["sessions"] = visible + [s for i, s in enumerate(rows) if not start <= i < end and
+        ((session_id and s["session_id"] == session_id) or (dispatch_id and dispatch_id in s.get("dispatch_ids", ())))]
+
+
 def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_id="", *, preview_history=False):
     """Keep the history page in its original order and include the current conversation's cards."""
     rows = state["sessions"]
     def key(row):
         return (row.get("executor") or "codex", row.get("conversation_id") or "", row["session_id"])
     history = {key(row) for row in rows}
-    state["history_keys"] = [key(row) for row in rows[:limit]]
-    state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
-    scoped = build_state(50, session_id, dispatch_id, conversation=conversation, preview_history=preview_history)
+    if "history_keys" not in state:
+        state["history_keys"] = [key(row) for row in rows[:limit]]
+        state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
+    scoped = build_state(max(limit, 50), session_id, dispatch_id, conversation=conversation, preview_history=preview_history)
     rows.extend(row for row in scoped["sessions"] if key(row) not in history)
     state["codex_quota"] = scoped["codex_quota"]
     state["pending_questions"] = list({(n["dispatch_id"], n["question_id"]): n for n in
@@ -1700,6 +1763,59 @@ def _launcher_snapshot(path, stamp):
     return dispatch_workspace.load_codex_dispatches(path) if stamp else []
 
 
+def _related_revisions(db, conversation=""):
+    """Changes outside a chat's own job rows that affect its visible controls."""
+    if db is None:
+        return []
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    versions = []
+    if "event_archives" in tables:
+        scope = " WHERE a.owner=?" if conversation else ""
+        fields, joins = ["a.id", "a.batch", "a.quiet", "a.last_attempt", "a.attempts"], []
+        for table, alias, columns in (("event_terminals", "t", ["t.batch","t.ready"]),
+                                      ("event_outbox", "o", ["o.attempted_ms"]),
+                                      ("event_confirmations", "c", ["c.id"])):
+            if table in tables:
+                joins.append(f" LEFT JOIN {table} {alias} ON a.id={alias}.id")
+                fields.extend(columns)
+        receipts = db.execute("SELECT "+",".join(fields)+" FROM event_archives a"+"".join(joins)
+            + scope + " ORDER BY a.id", (conversation,) if conversation else ())
+        # Hash only delivery metadata. Never include prompts in the poll key.
+        digest = hashlib.sha256()
+        for row in receipts:
+            digest.update(json.dumps(tuple(row)).encode())
+        versions.append(digest.hexdigest())
+    if "dispatch_notices" in tables:
+        scope = (" WHERE sender IN (SELECT id FROM jobs WHERE conversation=?)"
+                 " OR target IN (SELECT id FROM jobs WHERE conversation=?)"
+                 " OR child_dispatch_id IN (SELECT id FROM jobs WHERE conversation=?)"
+                 " OR delivery IN (SELECT id FROM jobs WHERE conversation=?)") if conversation else ""
+        versions.append([tuple(r) for r in db.execute(
+            "SELECT state,count(*),max(updated_ms) FROM dispatch_notices"+scope+" GROUP BY state ORDER BY state",
+            (conversation,)*4 if conversation else ())])
+    if conversation:
+        if "workspace_runs" in tables:
+            versions.append([tuple(r) for r in db.execute("""SELECT j.id,j.attempt_id,j.workspace_checkout,l.access_mode,
+                w.ready FROM resource_leases l JOIN jobs j ON j.id=l.dispatch_id AND j.attempt_id IS l.attempt_id
+                LEFT JOIN workspace_runs w ON w.dispatch=j.id AND w.attempt IS j.attempt_id
+                WHERE l.kind='workspace' AND j.status='running' AND j.workspace_source IN
+                  (SELECT workspace_source FROM jobs WHERE conversation=? AND status='running') ORDER BY j.id""", (conversation,))])
+        if "dispatch_children" in tables:
+            versions.append(tuple(db.execute("""SELECT count(*),max(activity) FROM dispatch_children
+                WHERE dispatch IN (SELECT id FROM jobs WHERE conversation=?)""", (conversation,)).fetchone()))
+        # A handover may only append a job in the new owner's conversation.
+        versions.append([tuple(r) for r in db.execute("""SELECT id,status,updated,attempt_id FROM jobs
+            WHERE conversation!=? AND (executor,native_session_id) IN (
+                SELECT executor,native_session_id FROM jobs WHERE conversation=? AND native_session_id IS NOT NULL)
+            ORDER BY id""", (conversation,conversation))])
+    import dsh_automation
+    with dsh_automation.ledger() as ledger:
+        # A panel handover can update a Goal or scheduler binding before a
+        # replacement dispatch exists. Only include active-profile bindings.
+        versions.append(sorted(routing.session_routes.bindings(ledger)))
+    return versions
+
+
 def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
     # Keep global discovery for old records without a known native session.
     routing.reap_interrupted(conversation)
@@ -1710,6 +1826,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         if db is not None and version < 9:
             return compute_fingerprint(session_id, dispatch_id)
+        related = _related_revisions(db, conversation)
         compact = "json_extract(context_action,'$.state')" if db is not None and codex_context.has_context_action(db) else "NULL"
         rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
             native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
@@ -1750,7 +1867,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         *(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"]),
     ])
     import dsh_context
-    return (int(time.time() // 60), [tuple(row) for row in rows], launches,
+    return (int(time.time() // 60), [tuple(row) for row in rows], launches, related,
             dsh_context.fingerprint({r[8] for r in rows if r[1] == "dsh"}),
             [(str(path), run_models.signature(path)) for path in sorted(paths)],
             latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT)))
@@ -1764,6 +1881,7 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     recover_launchers()
     with routing.connection() as db:
         if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 9:
+            parts.append(str(_related_revisions(db)))
             for (registered,) in db.execute("""SELECT native_rollout_path FROM jobs
                     WHERE executor='codex' AND native_rollout_path IS NOT NULL GROUP BY native_rollout_path
                     ORDER BY MAX(status='running') DESC, MAX(updated) DESC, native_rollout_path"""):
@@ -1823,6 +1941,9 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
 def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
     if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str):
         raise ValueError(localize("请刷新面板后再中止当前任务"))
+    import dsh_context
+    if run_token.startswith(dsh_context.SCHEDULE_PREFIX):
+        return dsh_context.stop_schedule_turn(dispatch_id, run_token, scope)
     note = str(reason or "").strip()[:500] or None
     with routing.connection() as db:
         job = None
@@ -1837,7 +1958,7 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
     if job and job["status"] == "pending":
         if not scope and not run_token:
             raise ValueError(localize("请刷新面板后再中止当前任务"))
-        routing.cancel_pending(job["conversation"], dispatch_id, reason=note or "")
+        routing.cancel_pending(job["conversation"], dispatch_id, reason=note or "", source="panel")
         return {"requested": True, "status": "aborted"}
     if not run_token:
         if not job or not scope:
@@ -1857,6 +1978,7 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
                 params).rowcount
             if not changed:
                 raise ValueError(localize("这笔任务已结束或已重新启动"))
+            routing.record_stop_request(db, dispatch_id, "panel")
             control = db.execute("SELECT json_extract(trace,'$.dsh_control.run_token') FROM jobs WHERE id=?",
                                  (dispatch_id,)).fetchone()[0]
         if job["executor"] == "codex":
@@ -1876,9 +1998,12 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
     if job and job["executor"] == "dsh":
         if job["status"] != "running" or job["control"] != run_token:
             raise ValueError(localize("这笔任务已结束或已重新启动"))
-        if note and version >= 15:
+        if version >= 15:
             with routing.connection(True) as db:
-                db.execute("UPDATE jobs SET cancel_reason=coalesce(?,cancel_reason) WHERE id=?", (note, dispatch_id))
+                db.execute("""UPDATE jobs SET cancel_requested=1,cancel_reason=coalesce(?,cancel_reason)
+                    WHERE id=? AND status='running' AND json_extract(trace,'$.dsh_control.run_token')=?""",
+                    (note, dispatch_id, run_token))
+                routing.record_stop_request(db, dispatch_id, "panel")
         dsh_control.request_stop(run_token)
     else:
         dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG, attempt_id=attempt)
@@ -1927,7 +2052,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                   "/api/dispatch/continue": "continue", "/api/dispatch/native":"native", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
                   "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
-        reply_action = action in ("continue", "question_reply", "steer", "native")
+        if self.path == "/api/dispatch/subagents":
+            action = "subagents"
+        reply_action = action in ("continue", "question_reply", "steer", "native", "subagents")
         if not action:
             self.send_error(404)
             return
@@ -1992,6 +2119,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
                         dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
                 result = {"dispatch_receipt": receipt, "requested": True}
+            elif action == "subagents":
+                import dispatch_children
+                owner = routing.session_routes.web_owner(data)
+                result = dispatch_children.panel(owner, data.get("dispatch_id"), data.get("action"), data.get("data", {}))
             elif action == "steer":
                 target = routing.identity(data.get("dispatch_id"))
                 with routing.connection() as db:
@@ -2027,6 +2158,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.update_json(dict(ok=not status.get("runtime_error"), pid=os.getpid(), **status,
                                   listener=event_followup.listener_status()))
             return
+        if url.path == "/api/goal":
+            import event_followup
+            params = parse_qs(url.query)
+            try:
+                self.update_json(event_followup.checkpoint_page(params['conversation_id'][0],
+                    params['dispatch_id'][0], int(params.get('before', ['0'])[0])))
+            except (KeyError, ValueError):
+                self.send_error(400)
+            return
         if url.path == "/api/update":
             query = parse_qs(url.query)
             self.update_json(updates.update_result(cli_updates.check, query.get('manual') == ['1'],
@@ -2037,9 +2177,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             get = lambda key: opts.get(key, [""])[0]
             query = get("query")[:240]
             sid, did = get("session_id")[:128], get("dispatch_id")[:128]
-            if url.path == "/api/text":
+            scope = get("conversation_id") if get("scope") == "current" else ""
+            if get("scope") == "current" and not routing.is_identity(scope):
+                self.send_error(400)
+                return
+            if url.path == "/api/state" and get("detail") in ("codex", "dsh", "omp"):
                 try:
-                    data = turn_text_page(build_state(1, sid, did), sid, get("turn_id"), did, get("field"),
+                    data = session_detail(sid, did, get("detail"), conversation=scope)
+                except ValueError:
+                    self.send_error(400)
+                    return
+            elif url.path == "/api/text":
+                try:
+                    data = turn_text_page(build_state(1, sid, did, conversation=scope), sid, get("turn_id"), did, get("field"),
                                           get("revision"), int(get("start")), MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
@@ -2047,7 +2197,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif url.path == "/api/history":
                 try:
                     before = int(get("before"))
-                    data = event_page(build_state(1, sid, did), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES, did)
+                    data = event_page(build_state(1, sid, did, conversation=scope), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES, did)
                 except ValueError:
                     self.send_error(400)
                     return
@@ -2056,11 +2206,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 selected = opts.get("conversation_id", [None])[0]
                 language = preferred_language()
                 preview = get("preview") == "1"
-                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                limit = min(200, max(1, int(get("limit")))) if re.fullmatch(r"\d{1,3}", get("limit")) else 25
+                page = int(get("page")) if re.fullmatch(r"\d{1,6}", get("page")) else None
+                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, limit, page, scope,
+                    routing.session_routes.title_stamp(), compute_fingerprint(sid, did)]).encode()).hexdigest()
                 if fp == get("last_fingerprint"):
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
                 else:
-                    data = build_state(25, sid, did, query=query, preview_history=preview)
+                    count = limit if page is None else (page + 1) * limit + 1
+                    data = build_state(count, sid, did, conversation=scope, query=query, preview_history=preview)
+                    if page is not None:
+                        page_history(data, page, limit, sid, did)
                     if selected is None:
                         initial = build_state(25) if query.strip() else data
                         selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
@@ -2070,9 +2226,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except ValueError:
                             self.send_error(400)
                             return
-                        add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
+                        if not scope or query or page:
+                            add_conversation_tasks(data, selected, limit, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
                     data["chat_tokens"] = routing.session_routes.web_chats(data)
+                    data["chat_titles"] = routing.session_routes.chat_titles(data)
+                    data["history_projects"] = routing.session_routes.history_projects(data)
+                    data["supports_session_detail"] = True
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)
