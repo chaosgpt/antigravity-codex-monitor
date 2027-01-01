@@ -560,7 +560,7 @@ def reconcile_delivery(owner, events_dir):
     return True
 
 
-def deliver(owner, artifacts, agentapi, events_dir):
+def deliver(owner, artifacts, agentapi, events_dir, *, pool=None):
     import event_followup as events
     import followup_hook as files
     from dsh_automation import ledger
@@ -655,12 +655,20 @@ def deliver(owner, artifacts, agentapi, events_dir):
                 with ledger(True) as db:
                     db.executemany("DELETE FROM metadata WHERE key=? AND value=?",marks)
     message = prompt(batch)
-    ok = False
+    def confirm(response):
+        try:
+            ok = not response.returncode and json.loads(response.stdout)['response']['sendMessage']==dict(recipientId=owner,content=message)
+        except (ValueError,KeyError,TypeError):
+            ok = False
+        ok = ok or events.accepted(events_dir,owner,message)
+        with ledger(True) as db:
+            _mark(db,owner,batch,ok)
+        return ok
+    if pool:
+        pool.submit(owner,agentapi,message,15,confirm)
+        return
     try:
         res = events.send_agentapi(agentapi,owner,message,timeout=15)
-        ok = not res.returncode and json.loads(res.stdout)['response']['sendMessage']==dict(recipientId=owner,content=message)
-    except (ValueError,KeyError,TypeError,OSError,subprocess.SubprocessError):
-        pass
-    ok = ok or events.accepted(events_dir,owner,message)
-    with ledger(True) as db:
-        _mark(db,owner,batch,ok)
+    except (OSError,subprocess.SubprocessError):
+        res = subprocess.CompletedProcess([],1)
+    confirm(res)

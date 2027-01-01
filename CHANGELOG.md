@@ -1,8 +1,86 @@
 # 更新日志 / Changelog
 
-[v2.8.12](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.12) | [v2.8.11](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11) | [历史版本 / Earlier releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases)
+[v2.8.15](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.15) | [v2.8.14](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.14) | [v2.8.13](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.13) | [v2.8.12](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.12) | [v2.8.11](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11) | [历史版本 / Earlier releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases)
 
-## v2.8.13 开发版 / Unreleased
+## v2.8.15
+
+[#139](https://github.com/Lyl101010/antigravity-codex-monitor/issues/139) 减少面板刷新和事件监听的重复读盘。DSH 运行进度变化时优先更新受影响的会话。单笔任务连接常驻 DSH 服务时省去额外的命令行进程。#139 保持开放，剩余架构改造计划在 v2.8.16 完成。
+
+Panel refreshes and the event listener now read fewer files. DSH progress updates refresh affected sessions when possible. Single dispatches connect directly to resident DSH services. Issue #139 remains open for the remaining architecture work planned for v2.8.16.
+
+[#140](https://github.com/Lyl101010/antigravity-codex-monitor/issues/140) 在 App 和独立浏览器中续派 Codex 或 DSH 任务时，只需选择回执方式和接收对话。App 从当前对话发起，独立浏览器面板从选中任务的所属对话发起。跨对话续派可保留父单收件人，也可在本机确认后转给发起对话或同项目其他对话。
+
+The App and standalone browser now offer separate receipt and recipient menus for Codex and DSH replies. The reply form shows the receiving chat. Changing it transfers the session and future notices after local confirmation.
+
+[#128](https://github.com/Lyl101010/antigravity-codex-monitor/issues/128) 已启动的 DSH 任务采用默认正常通知时也会显示回执标识。续派转交后，旧轮次保留当时的回执标识。
+
+DSH turns now show a normal receipt badge even when the default required no override. Earlier turns retain their own badges after a transfer.
+
+[#137](https://github.com/Lyl101010/antigravity-codex-monitor/issues/137) 缩短派单和续接工具的说明，省去输入结构中重复的自动标题。保留全部参数、默认值与运行时校验。根据桌面宿主实测更新工具用量估算。
+
+Dispatch and continuation use shorter descriptions and omit redundant input titles. All parameters, defaults and runtime checks are preserved. Tool estimates reflect measurements from the desktop host.
+
+在“首次询问”模式下，指定可用执行器后会提示提交一笔任务并等待面板确认。如果指定的执行器不可用，即使模型继续提交，也不会自动派给另一个执行器。
+
+In Ask mode, requesting an available executor now prompts the model to submit a single task for panel confirmation. If that executor is unavailable, a subsequent submission cannot silently run on the other executor.
+
+修复长会话或多个不可读来源使 `read_session` 重复翻页的问题。面板在极小的响应上限下会省略空白的可选字段，保留任务操作、模型和工作目录。
+
+Session queries now finish paging through long histories and unavailable sources. Under very small response limits, the panel can omit empty optional fields while keeping task controls, model information and workspace paths.
+
+[#133](https://github.com/Lyl101010/antigravity-codex-monitor/issues/133) 感谢 [@Henghada](https://github.com/Henghada) 提议统一查询。反重力、Codex 和 DSH 可用 `read_session` 读取可见消息和工具错误，逐会话续读。主聊天和派单的授权可分别撤销。`include_thinking=true` 仅查询公开的思考摘要，缺少摘要时明确标注。
+
+Thanks to [@Henghada](https://github.com/Henghada) for proposing a shared read-only session tool. Antigravity, Codex and DSH can inspect messages and tool errors with per-session cursors. Host and worker permissions are independent. `include_thinking=true` requests public summaries and reports their availability per session.
+
+[#136](https://github.com/Lyl101010/antigravity-codex-monitor/issues/136) 支持同一聊天批量派发 DSH 普通新任务，逐笔登记、限流启动和核对回执。单笔回执不再重复加载整个面板。并行任务卡片保留最新动态，长日志按需查看。
+
+DSH batches return per-task receipts and launch in bounded groups. Single submissions skip the dashboard scan. Parallel cards retain their latest activity when long logs are paged.
+
+修复缺少宿主工具缓存时的首次派单、弹窗标题错位、并行任务活动丢失和翻页失败后跳页。托管工作树默认只允许一个写任务。当前工作区的高级设置可允许不同会话写入同一个已有工作树。只读评审直接读取工作树现有文件。精简回执核对当前任务的执行批次和版本，旧文件被占用时可回退到标准回执。
+
+Fixed first dispatches without a host cache, dialog titles, missing activity on parallel tasks and page jumps after failed requests. A managed worktree defaults to one writer. The advanced workspace setting lets distinct sessions share an existing checkout. Reviews read existing files without modifying the checkout. Brief receipts now check both the attempt and revision and fall back to standard receipts when older files are locked.
+
+[#119](https://github.com/Lyl101010/antigravity-codex-monitor/issues/119) [@gxxc](https://github.com/gxxc) 在 [#132](https://github.com/Lyl101010/antigravity-codex-monitor/pull/132) 贡献了实验性的精简终态回执，默认关闭。在 `CODEX_HOME` 下创建内容为 `1` 的 `monitor-brief.flag` 可开启。环境变量 `ANTIGRAVITY_MONITOR_BRIEF_RECEIPT` 优先，仅 `1`、`true`、`on`、`yes` 开启。写入任务超过 2300 字符、只读任务超过 4000 字符时保留首尾并另存全文。有待答问题或全文保存失败时沿用标准回执。
+
+Thanks to [@gxxc](https://github.com/gxxc) for the opt-in brief terminal receipts in [#132](https://github.com/Lyl101010/antigravity-codex-monitor/pull/132). To enable them, write `1` to `monitor-brief.flag` in `CODEX_HOME`. The environment variable `ANTIGRAVITY_MONITOR_BRIEF_RECEIPT` takes precedence. Only `1`, `true`, `on` and `yes` enable the feature. Write replies over 2,300 characters and read-only replies over 4,000 use excerpts with a separate full file. Open questions or a failed full save use the standard receipt.
+
+[#127](https://github.com/Lyl101010/antigravity-codex-monitor/issues/127) 默认仅预加载派单和续接，其余 15 项按需加载。升级时迁移 v2.8.13 和 v2.8.14 的旧默认配置，支持保留和撤销。如果工具从宿主清单消失，可通过面板或安装包检查加载设置，用 `doctor --host` 核对裁剪情况。
+
+[#120](https://github.com/Lyl101010/antigravity-codex-monitor/issues/120) 按需调用首次传对象，兼容已到达钩子的历史文本。拒绝混用外壳和未知字段，保留原聊天绑定与授权检查。宿主可能在调用钩子前拒绝字符串，遇到投递结果不明时先核对原回执。
+
+[#128](https://github.com/Lyl101010/antigravity-codex-monitor/issues/128) 新派单置顶，续派、定时唤醒及完成时保留原顺序。长派单单击展开，全文原位替换预览。DSH 按每轮实际记录显示回执策略。
+
+[#129](https://github.com/Lyl101010/antigravity-codex-monitor/issues/129) 卡片、侧栏与弹窗共享本对话页码和总数，选中页外任务时仍保留整页。历史和搜索单独计数。翻页复用按会话合并的摘要，选中时再加载详情。
+
+[#130](https://github.com/Lyl101010/antigravity-codex-monitor/issues/130) 派单和续接向宿主直接声明 9 处可选字符串枚举，沿用原有参数校验和默认值。更新预加载用量估算。
+
+[#131](https://github.com/Lyl101010/antigravity-codex-monitor/issues/131) 始终原地和始终 Worktree 支持 Codex 与 DSH 在同一目录并行读写，覆盖跨聊天和普通文件夹。工作树快照全部准备好后，其他聊天即可在源目录写入，无需等待工作树任务结束。智能决定继续按占用情况隔离新写单。同一原生会话、快照源目录和旧启动器的安全检查独立生效。
+
+Dispatch and continuation now publish nine optional string enums directly and retain server-side validation. In-place and Worktree allow parallel reads and writes across chats and executors, including in plain folders. Once all snapshots are ready, other chats can write to the source directory while worktree jobs continue. Auto still isolates busy Git projects. Native sessions and worktree snapshots keep their existing protections.
+
+New tasks appear first. Continuing, waking or completing a task preserves its position. A single click replaces the request preview with the full text. DSH labels reflect the stored receipt policy for each round. Chat cards, the sidebar and the picker share the same total and page. History and search counts stay independent. Paging reuses session summaries and fetches the selected log separately.
+
+Only submit and continue preload by default. The other 15 tools use object input on demand. Existing stock all-preloaded settings can be kept or restored. The panel and installer provide loading checks and recovery instructions. The hook accepts legacy text when delivered, and both routes validate fields before dispatch. A host can reject strings before invoking the hook.
+
+## v2.8.14
+
+[#124](https://github.com/Lyl101010/antigravity-codex-monitor/issues/124) 中止 DSH 派单时按执行编号核对父回合与子代理，等待收尾期间保留写入占用。首单结束后，原聊天可以单停本轮、暂停指定计划或一起执行。普通续接最多等待 120 秒，保留无法确认来源的输入。监听器退出或停止推进后会尝试恢复，慢发送不再让其他空闲聊天排队等待同一条发送命令。
+
+独立浏览器面板新增「定时管理」。从任务菜单或顶部菜单进入，按所属对话查看和修改计划。暂停计划、中止当前轮及组合操作分别显示作用范围。更改计划时仍需在本机确认。
+
+[#125](https://github.com/Lyl101010/antigravity-codex-monitor/issues/125) 在「新对话默认配置」中新增「Codex 派单成功后自动标为已读」，默认关闭。仅对支持此功能的 `app-server` 新派单和续派生效。已有未读消息、手动未读标记和其他窗口的新结果都会保留。
+
+DSH cancellation tracks the parent and its subagents by attempt, keeping the writer lease until the stop is confirmed. The original chat can stop a single scheduled turn, pause selected schedules or do both after the first dispatch finishes. Continuations wait up to 120 seconds and preserve unknown input. The receipt service supervises its listener and sends to different chats in parallel.
+
+The standalone browser panel now offers **Schedules** from each task menu and the toolbar. Schedule changes stay scoped to the owning chat and require local confirmation. You can pause a schedule, stop a run, or do both when a single schedule owns the run.
+
+[#125](https://github.com/Lyl101010/antigravity-codex-monitor/issues/125) adds **Mark successful Codex tasks as read** to **New chat defaults**. This opt-in setting works for new tasks and follow-ups on supported `app-server` versions. Earlier unread messages, manual unread marks and newer results from other windows stay unread.
+
+升级后重载 Monitor 和 DSH 桌面桥。常驻 SDK 请在空闲时重启。手动安装只需插件 ZIP。GitHub 暂时限制更新查询时，面板可从 `monitor-update.json` 读取版本和 ZIP 信息。
+
+After upgrading, reload Monitor and the DSH desktop bridge. Restart the resident SDK when idle. Manual installation only needs the plugin ZIP. The panel can read version and ZIP information from `monitor-update.json` when GitHub temporarily limits update queries.
+
+## v2.8.13
 
 [#120](https://github.com/Lyl101010/antigravity-codex-monitor/issues/120) 安装时默认直接注册模型可用的全部 16 个工具，包括 Codex 和 DSH 的模型查询。每轮会多加载这些工具的参数说明，保留用户已设置的加载方式。旧入口和 MCP 服务可以还原一层或两层 JSON 字符串包裹的参数对象。参数异常只记录类型和处理结果，不记录内容。仅限面板的操作保持原权限。
 

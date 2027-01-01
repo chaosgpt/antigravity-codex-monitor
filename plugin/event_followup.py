@@ -33,6 +33,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
 from contextlib import ExitStack, closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import dispatch_log
 import dispatch_notices
@@ -162,6 +165,32 @@ def register(conversation, dispatch):
         return register_in_transaction(db, conversation, dispatch)
 
 
+def read_listener_record():
+    path = routing.database().parent / ".monitor-listener.json"
+    try:
+        raw = path.read_bytes()
+    except PermissionError as denied:
+        if os.name != "nt":
+            raise
+        # Windows can deny an open during the heartbeat's atomic replace.
+        # A dispatch may hold the SQLite writer lock, so keep waits to 31 ms.
+        for delay in (.001, .002, .004, .008, .016):
+            time.sleep(delay)
+            try:
+                raw = path.read_bytes()
+                break
+            except PermissionError:
+                continue
+            except FileNotFoundError:
+                raise denied from None  # A disappearing file is not a legacy listener.
+        else:
+            raise
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError("Invalid Monitor listener record")
+    return record
+
+
 def listener_ready(db, *, check_record=True):
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_listeners'").fetchone():
         return False
@@ -171,14 +200,21 @@ def listener_ready(db, *, check_record=True):
     if not check_record:
         return True
     try:
-        record = json.loads((routing.database().parent / ".monitor-listener.json").read_bytes())
+        record = read_listener_record()
     except FileNotFoundError:
         return True  # A pre-registration-file sidecar may still own this ledger.
     except (OSError, ValueError):
         return False
-    if not isinstance(record, dict) or record.get("pid") != listener[0] or record.get("port") != listener[1]:
+    if record.get("pid") != listener[0] or record.get("port") != listener[1]:
         return False
-    # Both files can be stale if Windows recycled the recorded process ID.
+    if isinstance(record.get("heartbeat"), int) and not -5000 <= routing.now_ms()-record["heartbeat"] <= 20000:
+        return False
+    return _owns_listener_lease(listener[0], record)
+
+
+def _owns_listener_lease(pid, record):
+    # A live recycled PID and the previous registration can coexist briefly
+    # with a new listener holding the lock before its SQLite commit.
     lease = routing.database().parent / ".monitor-event-sidecar.lock"
     if not lease.is_file():
         return False
@@ -186,7 +222,14 @@ def listener_ready(db, *, check_record=True):
         with locked(lease, wait=False):
             return False
     except dispatch_log.LockBusy:
-        return True
+        if "heartbeat" not in record:  # Pre-heartbeat sidecar.
+            return True
+        try:
+            with lease.open("rb", buffering=0) as handle:
+                handle.seek(1)  # Byte zero is locked on Windows.
+                return handle.read(32) == str(pid).encode("ascii")
+        except OSError:
+            return False
     except OSError:
         return False
 
@@ -367,7 +410,13 @@ def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
         goal = receipt.get("goal")
         if terminals_only and questions:
             continue
-        actionable = bool(questions) or status in followup_hook.TERMINAL
+        stop_warning = status == "running" and receipt.get("stop_state") in ("offline","unknown","unsupported","stopping") and (
+            db.execute("SELECT 1 FROM sqlite_master WHERE name='dsh_stop_pending'").fetchone() and
+            db.execute("SELECT 1 FROM dsh_stop_pending WHERE dispatch=? AND attempt=?",
+                       (dispatch,receipt["attempt_id"])).fetchone())
+        if stop_warning:
+            status = "stop_unconfirmed"
+        actionable = bool(questions or stop_warning) or status in followup_hook.TERMINAL
         superseded = (status in followup_hook.TERMINAL and previous and not goal
                       and dispatch_notices.has_task_child(db, dispatch, conversation))
         question_versions = {q["question_id"]: q["revision"] for q in receipt["pending_questions"]}
@@ -388,17 +437,27 @@ def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
                         AND q.state='open' LIMIT 1""",(dispatch,conversation)).fetchone())
         if actionable and changed:
             event_id = terminal_events.identity(conversation, dispatch, token)
-            filename = followup_hook.receipt_filename(dispatch)
+            if goal and status in followup_hook.TERMINAL:
+                stage_goal(db, receipt, event_id)
+            followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
+            filename = (
+                followup_hook.receipt_filename(dispatch)
+                if (questions or stop_warning)
+                else followup_hook.notice_receipt_filename(artifacts, dispatch, receipt)
+            )
             # Only fixed text and validated identifiers reach the host command wrapper.
             prompt = (f"Monitor event {event_id}. Dispatch {dispatch} is {status}. "
                       f"Read {filename} in this conversation's artifacts. "
                       "Match the dispatch ID. Show any open question and wait for the user. "
                       "Otherwise verify and report the result once. Monitor handles the next event.")
+            if stop_warning:
+                prompt = (f"Monitor stop {event_id}. Dispatch {dispatch} may still be writing. "
+                          "Check get_dispatch_status and the original DSH host before resuming.")
             if questions:
                 import dsh_approvals
                 prompt = dsh_approvals.event_prompt(db,receipt,event_id,filename,prompt)
             quiet = ""
-            if not questions:
+            if not questions and not stop_warning:
                 if terminal_events.requested_abort(db, receipt):
                     quiet = "requested_abort"
                 elif terminal_events.read(db, conversation, receipt):
@@ -413,11 +472,8 @@ def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
                 db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
                               WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
                            (event_id, dispatch, prompt, event_id))
-            if goal and status in followup_hook.TERMINAL:
-                stage_goal(db, receipt, event_id)
-            followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
             followup_hook.register_directory(db, conversation, artifacts)
-            if not questions:
+            if not questions and not stop_warning:
                 terminal_events.add(db, event_id, receipt, quiet)
             db.execute("UPDATE jobs SET panel_notified=1 WHERE id=? AND origin='panel' AND panel_notified=0", (dispatch,))
             for qid in questions:
@@ -431,10 +487,9 @@ def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
 def accepted(events_dir, owner, prompt):
     """Reconcile a possibly interrupted send against this sidecar's host-owned journal."""
     expected = {"recipientId": owner, "content": prompt}
-    try:
-        files = list(events_dir.iterdir())
-    except FileNotFoundError:
-        return False
+    # A missing or inaccessible host journal is not proof that a previous
+    # send failed. Leave the claim in place until it can be reconciled.
+    files = list(events_dir.iterdir())
     unreadable = None
     for path in files:
         if path.suffix == ".json":
@@ -524,7 +579,8 @@ def send_agentapi(agentapi, owner, message, *, timeout):
     command = agentapi_command(agentapi)
     if not command:
         raise FileNotFoundError("agentapi not found")
-    return subprocess.run([*command, "send-message", owner, message], capture_output=True, timeout=timeout)
+    return subprocess.run([*command, "send-message", owner, message], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=timeout)
 
 
 def agentapi_diagnostic(response):
@@ -543,7 +599,59 @@ def agentapi_diagnostic(response):
     return f"agentapi exited {response.returncode}" + (f": {detail}" if detail else "")
 
 
-def deliver_one(owner, agentapi, events_dir, *, allow_wait=False):
+def _delivery_log(stage, **fields):
+    # The caller supplies only correlation IDs, counts and timing. Never log
+    # the host command line, diagnostic payload or chat contents.
+    try:
+        print("Monitor delivery " + json.dumps(dict(ts=routing.now_ms(),pid=os.getpid(),stage=stage,**fields)),
+              file=sys.stderr,flush=True)
+    except OSError:
+        pass
+
+
+class DeliveryPool:
+    """Only the listener thread touches SQLite, idle state and the module generation."""
+    def __init__(self, workers=4):
+        self.instance = os.urandom(8).hex()
+        self.pool = ThreadPoolExecutor(workers, thread_name_prefix="monitor-send")
+        self.limit = workers
+        self.active = {}
+        self.last_owner = None
+        self.last_failure = None
+
+    def available(self, owner):
+        return owner not in self.active and len(self.active) < self.limit
+
+    def submit(self, owner, agentapi, message, timeout, confirm):
+        if not self.available(owner):
+            raise RuntimeError("Delivery slot not reserved")
+        key = hashlib.sha256(message.encode()).hexdigest()[:16]
+        started = time.monotonic()
+        self.active[owner] = (self.pool.submit(send_agentapi, agentapi, owner, message, timeout=timeout),
+                              confirm, key, started)
+        _delivery_log("send", instance=self.instance, event=key, inflight=len(self.active), timeout=timeout)
+        self.last_owner = owner
+
+    def collect(self):
+        for owner, (future, confirm, key, started) in list(self.active.items()):
+            if future.done():
+                del self.active[owner]
+                fields = dict(instance=self.instance,event=key,elapsed_ms=round((time.monotonic()-started)*1000))
+                try:
+                    response = future.result()
+                    fields["code"] = response.returncode
+                    confirmed = confirm(response)
+                    _delivery_log("confirmed" if confirmed else "unconfirmed", **fields)
+                except Exception as exc:
+                    self.last_failure = type(exc).__name__
+                    _delivery_log("pending", error=self.last_failure, **fields)
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+        self.collect()
+
+
+def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None):
     with routing.connection() as db:
         row = terminal_events.select(db, owner, allow_wait=allow_wait)
     if row is None:
@@ -564,6 +672,10 @@ def deliver_one(owner, agentapi, events_dir, *, allow_wait=False):
     with routing.connection(True) as db:
         if row != terminal_events.select(db, owner, allow_wait=allow_wait):
             return
+        if prompt.startswith("Monitor stop ") and not db.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND status='running' AND cancel_requested=1",(row["dispatch"],)).fetchone():
+            db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
+            return
         if delegated:
             import dsh_approvals
             if not dsh_approvals.delivery_current(db, owner, row):
@@ -573,7 +685,13 @@ def deliver_one(owner, agentapi, events_dir, *, allow_wait=False):
             if waiting:
                 return
         prompt = terminal_events.claim(db, owner, row, artifacts)
-    response = send_agentapi(agentapi, owner, prompt, timeout=60)
+    if pool:
+        pool.submit(owner, agentapi, prompt, 60, lambda response: _confirm_send(event_id, owner, prompt, response))
+        return True
+    return _confirm_send(event_id, owner, prompt, send_agentapi(agentapi, owner, prompt, timeout=60))
+
+
+def _confirm_send(event_id, owner, prompt, response):
     if response.returncode:
         raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")
     reply = json.loads(response.stdout)
@@ -585,7 +703,7 @@ def deliver_one(owner, agentapi, events_dir, *, allow_wait=False):
     return True
 
 
-def process_owner(owner, idle_since, agentapi, events_dir):
+def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
     with routing.connection() as db:
         pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
                                 WHERE owner=? LIMIT 1""", (owner,)).fetchone()
@@ -660,11 +778,13 @@ def process_owner(owner, idle_since, agentapi, events_dir):
         stage(db, owner, artifacts)
         pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
                                 WHERE owner=? LIMIT 1""", (owner,)).fetchone()
+    if pool and not pool.available(owner):
+        return
     if pending:
-        if deliver_one(owner, agentapi, events_dir, allow_wait=True):
+        if deliver_one(owner, agentapi, events_dir, allow_wait=True, pool=pool):
             idle_since.pop(owner, None)
     elif owner in dsh_automation.owners():
-        dsh_automation.deliver(owner,artifacts,agentapi,events_dir)
+        dsh_automation.deliver(owner,artifacts,agentapi,events_dir, **({"pool":pool} if pool else {}))
         idle_since.pop(owner, None)
     else:
         idle_since.pop(owner, None)
@@ -679,10 +799,15 @@ def listener_status():
             pid, port = db.execute("SELECT pid,port FROM event_listeners WHERE owner='*'").fetchone()
         status = dict(state="unconfirmed", pid=pid)
         try:
-            record = json.loads((routing.database().parent / ".monitor-listener.json").read_bytes())
-            if (isinstance(record, dict) and record.get("pid") == pid and record.get("port") == port
-                    and isinstance(record.get("build"), str) and len(record["build"]) == 24):
+            record = read_listener_record()
+            if (record.get("pid") == pid and record.get("port") == port
+                    and isinstance(record.get("build"), str) and len(record["build"]) == 24
+                    and _owns_listener_lease(pid, record)):
                 status.update(state="registered", loaded_build=record["build"])
+                if isinstance(record.get("heartbeat"), int):
+                    status.update({k:record.get(k) for k in ("heartbeat","instance","last_scan","pending_chats","inflight","last_failure")})
+                    if routing.now_ms()-record["heartbeat"] > 20000:
+                        status["state"] = "stalled"
         except (ValueError, OSError):
             pass  # Legacy listener, or a startup in progress.
         return status
@@ -734,24 +859,42 @@ def _listener_generation(previous):
 
 
 def _listen(sock, agentapi, events_dir, build):
+    pool = DeliveryPool()
+    try:
+        return _delivery_loop(sock, agentapi, events_dir, build, pool)
+    finally:
+        pool.close()
+
+
+def _delivery_loop(sock, agentapi, events_dir, build, pool):
     # The journal and SQLite outbox survive generation changes. Never reload
     # between sending a notification and recording its acknowledgement.
     with routing.connection(True) as db:
         install_schema(db)
     try:
         followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2))
+                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2, heartbeat=routing.now_ms()))
     except OSError as exc:
         print(f"Monitor listener status unavailable: {exc}", file=sys.stderr)
     idle_since = {}
-    recover_at = 0
+    last_scan = None
+    _delivery_log("registered", instance=pool.instance)
+    recover_at = heartbeat_at = 0
+    import updates
+    probe = updates.RuntimeProbe()
+    reloading = False
     check_at = time.monotonic() + 3
     while True:
+        pool.collect()
         if time.monotonic() >= check_at:
             try:
-                replacement = _listener_generation(build)
-                if replacement:
-                    return replacement
+                root = Path(__file__).resolve().parent
+                changed = not build or updates._updating(root) or probe.read(root, time.monotonic()) != build
+                reloading = bool(pool.active and build and changed)
+                if changed and not pool.active:
+                    replacement = _listener_generation(build)
+                    if replacement:
+                        return replacement
             except BlockingIOError:
                 pass  # An installer is still committing. Keep the old loop alive.
             except Exception as exc:
@@ -779,14 +922,31 @@ def _listen(sock, agentapi, events_dir, build):
             dsh_automation.tick()
             dispatch_notices.tick()
             owners.extend(x for x in dsh_automation.owners() if x not in owners)
+            last_scan = routing.now_ms()
         except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
             print(f"Monitor schedule check deferred: {exc}",file=sys.stderr,flush=True)
-        for owner in owners:
+        if time.monotonic() >= heartbeat_at:
+            record = dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2,
+                          heartbeat=routing.now_ms(), instance=pool.instance, last_scan=last_scan,
+                          pending_chats=len(owners), inflight=len(pool.active),
+                          last_failure=pool.last_failure)
             try:
-                process_owner(owner, idle_since, agentapi, events_dir)
+                followup_hook.save(routing.database().parent / ".monitor-listener.json", record)
+            except OSError:
+                print("Monitor heartbeat write failed", file=sys.stderr, flush=True)
+            heartbeat_at = time.monotonic() + 5
+        if pool.last_owner in owners:
+            split = owners.index(pool.last_owner)+1
+            owners = owners[split:] + owners[:split]
+        for owner in owners:
+            if reloading or owner in pool.active:
+                continue
+            try:
+                process_owner(owner, idle_since, agentapi, events_dir, pool=pool)
             except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                print(f"Monitor delivery pending for {owner}: {exc}", file=sys.stderr, flush=True)
-        sock.settimeout(.35 if owners or active_legacy else 3)
+                pool.last_failure = type(exc).__name__
+                print(f"Monitor delivery pending ({pool.last_failure})", file=sys.stderr, flush=True)
+        sock.settimeout(.35 if owners or active_legacy or pool.active else 3)
         try:
             sock.recv(1024)
         except socket.timeout:
@@ -800,12 +960,16 @@ def serve(agentapi, events_dir):
     # owner alone delivers the outbox. A second launch is a successful no-op.
     with ExitStack() as stack:
         try:
-            stack.enter_context(locked(directory / ".monitor-event-sidecar.lock", timeout=.5))
+            lease = stack.enter_context(locked(directory / ".monitor-event-sidecar.lock", timeout=.5))
         except OSError as exc:
             # The previous dispatch_log can still be loaded mid-upgrade.
             if not isinstance(exc, getattr(dispatch_log, "LockBusy", ())):
                 raise
             return
+        # Persist the current holder before reading the old registration.
+        lease.truncate(1)
+        lease.write(str(os.getpid()).encode("ascii"))
+        lease.flush()
         _serve_locked(agentapi, events_dir)
 
 
@@ -820,7 +984,7 @@ def _serve_locked(agentapi, events_dir):
             install_schema(db)
             # Publish the lease data before another process can observe this PID.
             followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2))
+                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2, heartbeat=routing.now_ms()))
             db.execute("INSERT OR REPLACE INTO event_listeners VALUES ('*',?,?)",
                        (sock.getsockname()[1], os.getpid()))
         handler = _listen
@@ -832,10 +996,80 @@ def _serve_locked(agentapi, events_dir):
                 db.execute("DELETE FROM event_listeners WHERE owner='*' AND pid=?", (os.getpid(),))
 
 
+def supervise(*, stall_seconds=45, poll_seconds=2):
+    """The App owns this process. Only replace an owned, exited or stalled listener."""
+    directory = routing.database().parent
+    directory.mkdir(parents=True, exist_ok=True)
+    pause = 1
+    while True:
+        try:
+            with locked(directory / ".monitor-supervisor.lock", wait=False):
+                while True:
+                    start = time.monotonic()
+                    child = subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),"--managed"],
+                                             stdin=subprocess.PIPE)
+                    _delivery_log("started", child=child.pid)
+                    last_progress, seen = start, None
+                    try:
+                        while child.poll() is None:
+                            time.sleep(poll_seconds)
+                            try:
+                                row = read_listener_record()
+                            except (OSError, ValueError):
+                                row = {}
+                            beat = row.get("heartbeat") if row.get("pid") == child.pid else None
+                            if isinstance(beat, int) and beat != seen:
+                                last_progress, seen = time.monotonic(), beat
+                            elif time.monotonic() - last_progress > stall_seconds:
+                                print("Monitor listener stalled, restarting", file=sys.stderr, flush=True)
+                                break
+                    finally:
+                        child.stdin.close()
+                        try:
+                            child.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait()
+                    _delivery_log("exited", child=child.pid, code=child.returncode, elapsed_ms=round((time.monotonic()-start)*1000))
+                    pause = 1 if time.monotonic()-start > 30 else min(15,pause*2)
+                    time.sleep(pause)
+        except dispatch_log.LockBusy:
+            time.sleep(5)
+
+
+def _watch_parent(pipe):
+    # A private pipe is inherited only by this worker. App shutdown closes it,
+    # including on Windows, where SIGTERM handlers may never run.
+    try:
+        os.read(pipe,1)
+    finally:
+        os._exit(0)
+
+
+def _monitor_parent():
+    # Windows cannot duplicate an inherited stdin pipe while another thread is
+    # blocked in ReadFile. Isolate the private channel before launching senders.
+    pipe = os.dup(0)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+    threading.Thread(target=_watch_parent, args=(pipe,), daemon=True).start()
+
+
 if __name__ == "__main__":
     followup_hook.use_server_home()
     data_dir = Path(os.environ["ANTIGRAVITY_EXECUTABLE_DATA_DIR"])
     agentapi = agentapi_command()
     if not data_dir.is_absolute() or not agentapi:
         sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
+    if "--supervise" in sys.argv:
+        supervise()
+    if "--managed" in sys.argv:
+        if os.name == "nt":
+            # No sender spawned by a crashed managed listener should outlive it.
+            from windows_job import protect_windows_children
+            try:
+                protect_windows_children()
+            except OSError:
+                print("Monitor sender containment unavailable",file=sys.stderr,flush=True)
+        _monitor_parent()
     serve(agentapi, data_dir.parent / "events")

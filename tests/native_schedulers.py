@@ -79,7 +79,13 @@ def main(scenario=None):
             env.update(DEEPSEEK_BASE_URL=f'http://127.0.0.1:{server.server_port}', DEEPSEEK_API_KEY=uuid.uuid4().hex,
                        NO_PROXY='localhost,127.0.0.1', HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
                        DO_NOT_TRACK='1', DSH_TELEMETRY='0')
-            args = ['node', str(Path(sys.argv[1]).resolve())]
+            entry = Path(sys.argv[1]).resolve()
+            if os.name == 'nt' and entry.name.lower() == 'dsh.cmd':
+                import dispatch_worker
+                with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_PATH=str(entry)):
+                    args = dispatch_worker.dsh_command(cwd, env)
+            else:
+                args = ['node', str(entry)]
             if preload:
                 args.insert(1, '--import=' + preload.resolve().as_uri())
             if role == 'sdk':

@@ -140,7 +140,7 @@ def exercise(c, cwd, source, target, busy, transport):
         c.release.set()
 
 
-def main(scenario=None):
+def main(scenario=None, *, case=None):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
         cwd, home = root/'repo', root/'codex'
@@ -154,6 +154,8 @@ def main(scenario=None):
             return peer
         dsh, codex = serve(MockDshMessagesHandler), serve(Responses)
         dsh.on_stream = stream
+        if case is not None:
+            dsh.case = codex.case = case
         (home/'config.toml').write_text(
             'model = "gpt-5.4"\nmodel_provider = "fixture"\n'
             '[model_providers.fixture]\nname = "Loopback"\n'

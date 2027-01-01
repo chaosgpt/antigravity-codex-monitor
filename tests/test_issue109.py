@@ -554,8 +554,15 @@ async function run(){
     q('[data-older]').click();
     await until(()=>q('.branch-history')?.textContent.includes('early b'),'history page');
     fill('send-B');
-    const select=q('.branch-compose select');select.value='followup';select.dispatchEvent(new Event('change'));
-    const send=q('.branch-compose button'), count=writes.length;
+    const select=q('.branch-compose select'), picker=q('.branch-compose .field-picker');
+    check(select.hidden&&picker&&!picker.disabled,'rounded delivery picker');
+    picker.scrollIntoView({block:'center',behavior:'instant'});
+    picker.click();
+    const follow=q('.branch-compose [role=option][data-value=followup]');
+    check(follow?.offsetWidth&&follow.getBoundingClientRect().right<=width,'delivery choices '+width);
+    follow.click();
+    check(select.value==='followup'&&picker.getAttribute('aria-expanded')==='false','delivery mode');
+    const send=q('.branch-compose .branch-send'), count=writes.length;
     send.scrollIntoView({block:'center',behavior:'instant'});
     const box=send.getBoundingClientRect();
     check(box.width>0&&box.left>=0&&box.right<=width+.5&&send.contains(doc().elementFromPoint(
@@ -576,7 +583,7 @@ async function run(){
     for(const accepted of [false,true]){
       finish=null;
       const sent=writes.length;
-      q('.branch-compose button').click();
+      q('.branch-compose .branch-send').click();
       await until(()=>finish&&editor().readOnly,'awaiting reply');
       await choose(1,'b');fill('separate draft');
       await choose(0,'a');
@@ -584,7 +591,7 @@ async function run(){
       finish(accepted);
       await until(()=>!editor().readOnly,'receipt returned');
       check(editor().value===(accepted?'':'draft-A'),'stale editor after delayed response '+lang+' '+width);
-      check(q('.branch-compose button').disabled===accepted&&writes.length===sent+1,'send availability');
+      check(q('.branch-compose .branch-send').disabled===accepted&&writes.length===sent+1,'send availability');
       await choose(1,'b');
       check(editor().value==='separate draft','other draft overwritten');
       fill('');
@@ -593,7 +600,7 @@ async function run(){
     delayed=false;
     if(width===320){
       queued=true;fill('preserve me');
-      q('.branch-compose button').click();
+      q('.branch-compose .branch-send').click();
       await until(()=>receipts[0]?.state==='pending','enqueued');
       const original=receipts[0].id;
       await choose(1,'b');await choose(0,'a');
@@ -604,21 +611,21 @@ async function run(){
       receipts[0].state='failed';
       await choose(1,'b');await choose(0,'a');
       check(!editor().readOnly&&editor().value==='preserve me','lost failed draft');
-      q('.branch-compose button').click();
+      q('.branch-compose .branch-send').click();
       await until(()=>receipts[0].state==='pending'&&receipts[0].id!==original,'new retry identity');
       receipts[0].state='accepted';
       await choose(1,'b');await choose(0,'a');
       check(editor().value==='','stale accepted draft');
       fill('check first');
-      q('.branch-compose button').click();
+      q('.branch-compose .branch-send').click();
       await until(()=>receipts[0].state==='pending','unknown enqueued');
       receipts[0].state='unknown';
       await choose(1,'b');await choose(0,'a');
-      check(editor().value==='check first'&&q('.branch-compose button').disabled,'accidental resend');
+      check(editor().value==='check first'&&q('.branch-compose .branch-send').disabled,'accidental resend');
       const token=branches[0].token;
       delete branches[0].token;
       await choose(1,'b');await choose(0,'a');
-      check(editor().readOnly&&editor().value==='check first'&&!q('.branch-compose button'),'offline draft');
+      check(editor().readOnly&&editor().value==='check first'&&!q('.branch-compose .branch-send'),'offline draft');
       branches[0].token=token;
       await choose(1,'b');await choose(0,'a');
       fill('');

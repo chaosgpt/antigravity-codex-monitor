@@ -146,6 +146,12 @@ class OwnershipTests(unittest.TestCase):
                        ('completed' if accepted else 'failed', sid if accepted else None,
                         json.dumps(trace), routing.now_ms(), did))
 
+    @unittest.skipUnless(os.name == "nt", "Win32 extended paths")
+    def test_extended_rollout_path_matches_regular_project(self):
+        sid, _ = self.rollout("\\\\?\\" + str(self.cwd.resolve()))
+        self.assertEqual([s["session_id"] for s in routes.list_codex(self.cwd)["sessions"]], [sid])
+        self.assertEqual(routes.codex_session(sid, self.cwd)["cwd"], str(self.cwd.resolve()))
+
     def test_codex_discovery_is_read_only_scoped_and_paged(self):
         self.rollout(self.root)
         self.rollout(source={'subagent':{}})
@@ -237,7 +243,12 @@ class OwnershipTests(unittest.TestCase):
             self.assertTrue(submit(**args)['replayed'])
             with self.assertRaises(ValueError):
                 submit(ownership='switch',expected_owner_revision=1)
+            with routing.connection(True) as db:
+                routing.dsh_alerts.install(db)
+                db.execute("INSERT INTO monitor_receipt_policy VALUES ('k','silent','off','test',NULL)")
             turn = self.turns('k')['k']
+            self.assertEqual(turn['receipt_policy'], 'silent')
+            self.assertEqual(turn['continue_receipt_policy'], 'normal')
             self.assertEqual((turn['session_owner'],turn['latest_parent']),('other','switched'))
             routing.continue_dispatch('chat',turn['latest_parent'],'back','three',origin='panel',
                 ownership='switch',expected_owner_revision=turn['owner_revision'],
@@ -466,7 +477,7 @@ async function run(){
               owner_revision:2,continue_revision:'new',latest_parent:'latest'});
   state.catalog_cwd='/repo';
   frame.src='panel.html';
-  await until(()=>q('.reply-compose [data-ownership]'),'reply');
+  await until(()=>q('.reply-compose [data-recipient-mode]'),'reply');
   for(const language of ['zh-CN','en'])for(const width of [320,360,780,781,1100]){
     frame.style.width=width+'px';state.language=language;
     first.executor=t.executor=width===780?'dsh':'codex';
@@ -474,11 +485,11 @@ async function run(){
     const title=q('#single-owner .session-owner');
     check(title?.textContent.includes(holder)&&title.offsetWidth>0,'single title '+width);
     const form=q('.reply-compose');form.closest('details').open=true;
-    const field=form.querySelector('[data-ownership]');
+    const field=form.querySelector('[data-recipient-mode]');
     const trigger=field.closest('label').querySelector('.field-picker');
     trigger.focus();
     check(field.hidden&&trigger===doc().activeElement&&trigger.getBoundingClientRect().right<=width+1,'choice '+width);
-    check(!field.value&&form.querySelector('[type=submit]').disabled,'no implicit choice');
+    check(field.value==='parent' && form.querySelector('[data-receipt]').value==='normal' && !form.querySelector('[data-ownership]'),'separate choices');
     trigger.click();
     const list=trigger.nextElementSibling;
     const radius=el=>parseFloat(frame.contentWindow.getComputedStyle(el).borderTopLeftRadius);
@@ -488,10 +499,10 @@ async function run(){
     check(!q('#native-entry').hidden,'menu');
   }
   set(q('.reply-compose textarea'),'draft','input');
-  set(q('.reply-compose [data-ownership]'),'keep');
+  set(q('.reply-compose [data-recipient-mode]'),'other');
+  check(q('.reply-compose [type=submit]').disabled,'choose target first');
   t.owner_revision++;push();await wait(100);
-  check(!q('.reply-compose [data-ownership]').value && q('.reply-compose textarea').value==='draft','stale '+JSON.stringify([q('.reply-compose [data-ownership]').value,q('.reply-compose [data-ownership]').dataset.choice,q('.reply-compose textarea').value]));
-  set(q('.reply-compose [data-ownership]'),'keep');
+  check(q('.reply-compose [data-recipient-mode]').value==='parent' && q('.reply-compose textarea').value==='draft','stale');
   q('.reply-compose [type=submit]').click();
   await until(()=>sent.length===1,'submit keep');
   check(sent[0].ownership==='keep' && sent[0].conversation_id==='chat' && sent[0].parent_dispatch_id==='latest'

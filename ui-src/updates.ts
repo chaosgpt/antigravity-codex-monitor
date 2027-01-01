@@ -1,3 +1,4 @@
+import { wireToolLoading } from './tool-loading';
 import { language, tr } from './language';
 type Notice = {from_version: string; to_version: string; message: string; message_key?: string};
 type Channel = 'monitor' | 'cli';
@@ -10,6 +11,8 @@ type CliStatus = {
 };
 export type UpdateState = {
   installed_version: string;
+  tool_loading?: {status: string; mode?: string; eager?: string[]; lazy?: string[]; disabled?: string[];
+    undo_available?: boolean; migrated?: boolean};
   cli?: CliStatus;
   latest_release_version?: string;
   available_version?: string;
@@ -47,6 +50,7 @@ export function wireUpdates(call: Call) {
   const migrationBody = document.getElementById('major-message')!;
   const dismiss = document.getElementById('major-dismiss') as HTMLButtonElement;
   const checkButtons = ['check-update-btn', 'menu-check-update'].map(id => document.getElementById(id) as HTMLButtonElement);
+  const tools = wireToolLoading();
   let state: UpdateState = {installed_version: ''};
   let actionError = '';
   let toastTimer = 0;
@@ -430,7 +434,8 @@ export function wireUpdates(call: Call) {
   });
   window.addEventListener('pagehide', cancelWaiting);
   return {cancelWaiting, showHint: showCheckToast,
-    runtime(next: Pick<UpdateState, 'installed_version' | 'reload_required' | 'runtime_error' | 'runtime_file'>) {
+    runtime(next: Pick<UpdateState, 'installed_version' | 'reload_required' | 'runtime_error' | 'runtime_file' | 'tool_loading'>) {
+      tools.update(next.tool_loading);
       if (installing || (!next.installed_version && !next.runtime_error)) return;
       const changed = !!next.reload_required !== !!state.reload_required || next.runtime_error !== state.runtime_error || next.runtime_file !== state.runtime_file;
       if (!changed && next.installed_version === state.installed_version) return;
@@ -452,6 +457,7 @@ export function wireUpdates(call: Call) {
     drawBadge();
     refreshLocalStatus();
   }, dispose() { window.clearInterval(timer); cancelWaiting(); }, redraw() {
+    tools.redraw();
     draw();
     if (dialog.open) { offerPending = true; showOffer(); }
   }, opened() { if (Date.now() - lastCheck >= 60000) void check(); }};

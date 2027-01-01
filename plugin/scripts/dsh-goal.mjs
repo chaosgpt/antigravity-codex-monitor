@@ -196,6 +196,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
         if (a === agent) failure = String(error);
       }),
     );
+    const inspections = new Set();
     stops.push(
       ctx.on('session/event', (owner, { type, data }) => {
         if (owner !== session) return;
@@ -237,6 +238,10 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
             } catch {
               input = {};
             }
+          if(data.name==='read_session'||(data.name==='run_code' && /read_session/.test(input?.code||''))){
+            inspections.add(data.callId);
+            input={redacted:true};
+          }
           if(data.name==='notify_dispatch'||(data.name==='run_code' && /notify_dispatch/.test(input?.code||'')))
             input={redacted:true};
           emit('tool_call', { callId: data.callId, tool: data.name, input:data.name==='notify_commander'?{}:input });
@@ -245,7 +250,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
           emit('tool_result', {
             callId: m.toolCallId,
             status: m.isError ? 'error' : 'completed',
-            result: textOf(m.content).slice(0, 32768),
+            result: inspections.delete(m.toolCallId) ? '[session query]' : textOf(m.content).slice(0, 32768),
           });
         } else if (type === 'turn/end') {
           if(run)run.valid=false;

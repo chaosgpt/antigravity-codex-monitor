@@ -21,7 +21,7 @@ import mcp_input as inputs
 class InputTests(unittest.TestCase):
     def test_legacy_session_tools_keep_their_schema_and_server(self):
         bind = runpy.run_path(str(PLUGIN / "scripts/conversation.py"))["bind"]
-        for name in inputs.SESSION_TOOLS:
+        for name in ("list_codex_sessions","list_dsh_sessions"):
             obj = {"cwd": "/work", "limit": 1}
             for value in (obj, json.dumps(obj), json.dumps(json.dumps(obj))):
                 args = dict(ServerName="custom_monitor", ToolName=name, Arguments=value)
@@ -109,6 +109,7 @@ server.mcp.run()
                          {"Arguments": {"conversation_id": 1}}, {"Arguments": '["never-log-this"]'}):
                 refused.append(send("tools/call", dict(name=name, arguments=args)))
             for payload, field in [
+                (dict(arguments=None), "arguments"),
                 (dict(arguments='["never-log-this"]'), "arguments"),
                 (dict(arguments='{"ambiguous":1,"ambiguous":2}'), "arguments"),
                 (dict(arguments={}, _meta="never-log-this"), "_meta"),
@@ -177,12 +178,55 @@ class HostFirstCallTests(unittest.TestCase):
         name = "mcp_" + (server or self.server) + "_" + tool
         return dict(conversationId=owner, toolCall=dict(name=name, args=args))
 
+    def test_eager_dispatch_enums_are_optional_strings_only_on_the_wire(self):
+        import asyncio
+        from copy import deepcopy
+        from jsonschema import Draft202012Validator
+        import server
+
+        fields = {"mode", "receipt_policy", "notify_mode", "ownership"}
+        cases = {
+            "open_codex_monitor": (fields | {"dsh_mode"}, {}),
+            "continue_monitor_dispatch": (fields, dict(parent_dispatch_id="p", reply="next")),
+        }
+        manager = server.mcp._tool_manager
+        originals = {name: deepcopy(manager.get_tool(name).parameters) for name in cases}
+        tools = asyncio.run(server.mcp.list_tools())
+        schemas = {t.name: t.model_dump(by_alias=True)["inputSchema"] for t in tools}
+        for name, (keys, base) in cases.items():
+            original = originals[name]
+            self.assertEqual(manager.get_tool(name).parameters, original)
+            host = Draft202012Validator(schemas[name])
+            host.validate(base)
+            for key, spec in original["properties"].items():
+                wire = schemas[name]["properties"][key]
+                if key not in keys:
+                    self.assertEqual(wire, {k: v for k, v in spec.items() if k != "title"})
+                    continue
+                with self.subTest(name=name, field=key):
+                    enum = next(item["enum"] for item in spec["anyOf"] if "enum" in item)
+                    self.assertEqual(wire, dict(type="string", enum=enum,
+                                               description=spec["description"]))
+                    for value in enum:
+                        host.validate({**base, key: value})
+                    legacy = {**base, key: None}
+                    self.assertEqual(inputs.validate_named(legacy, original), legacy)
+                    self.assertEqual(inputs.validated_fields({"Arguments": legacy}, original), legacy)
+                    for value in ("bad-value", 1, False):
+                        bad = {**base, key: value}
+                        self.assertFalse(host.is_valid(bad))
+                        with self.assertRaises(ValueError):
+                            inputs.validate_named(bad, original)
+                        with self.assertRaises(ValueError):
+                            inputs.validated_fields({"Arguments": bad}, original)
+
     def test_host_accepts_all_native_payloads_before_hook_and_sdk_sees_original_fields(self):
         import asyncio
         from jsonschema import Draft202012Validator
         from mcp.types import CallToolRequestParams
         import server
         examples = {
+            "open_codex_monitor_batch": dict(batch_id="many", tasks=[dict(dispatch_id="a",prompt="检查")]),
             "open_codex_monitor": dict(dispatch_id="d", prompt='中文\n{"id":1}', dsh_allow_subagents=False),
             "continue_monitor_dispatch": dict(parent_dispatch_id="p", reply="继续", dispatch_id="d"),
             "steer_monitor_dispatch": dict(dispatch_id="d", message="进度"),
@@ -195,7 +239,7 @@ class HostFirstCallTests(unittest.TestCase):
             "manage_dsh_workspace": dict(operation="switch", target="project", sync=False),
             "list_codex_sessions": dict(cwd="/tmp", limit=2),
             "list_dsh_sessions": dict(all_projects=False),
-            "read_dsh_session": dict(session_id="session-1", offset=0),
+            "read_session": dict(session_ids=["session-1"], active_only=False),
             "notify_conversation": dict(target="other", message="hello", related="a"*32),
             "respond_to_dsh_delegation": dict(nonce="f"*32, decision="hand_back", reason="ask"),
         }
@@ -205,7 +249,7 @@ class HostFirstCallTests(unittest.TestCase):
             return {t.name: t.model_dump(by_alias=True)["inputSchema"] for t in asyncio.run(server.mcp.list_tools())}
         published = schemas()
         self.assertEqual(published, schemas())
-        with patch("dsh_notices.attest", return_value="verified"), patch("dsh_approvals.attest", return_value=True), \
+        with patch("session_cursor.attest", return_value="verified"), patch("dsh_notices.attest", return_value="verified"), patch("dsh_approvals.attest", return_value=True), \
                 redirect_stderr(io.StringIO()):
             for name, schema in published.items():
                 original = server.mcp._tool_manager.get_tool(name).parameters
@@ -231,7 +275,7 @@ class HostFirstCallTests(unittest.TestCase):
                     expected = fields.copy()
                     if name in inputs.SCOPED_TOOLS:
                         expected["conversation_id"] = "room"
-                    if name == "notify_conversation":
+                    if name in ("notify_conversation","read_session"):
                         expected["proof"] = "verified"
                     for raw in (fields, json.dumps(fields), json.dumps(json.dumps(fields))):
                         with self.subTest(name=name, owner=owner, shape=type(raw)):

@@ -59,8 +59,97 @@ async function workspace(ctx, req, signal) {
   return { id: target.id, title: target.title, path: workspaceDirectory(registry, target) };
 }
 
+// Observe the accumulated events only. No agent activation, writer lease or
+// followup. A slow observation cannot monopolize the worker's tool callback.
+async function sessionEvents(ctx, req, signal) {
+  const query = ctx.get('sessionQuery');
+  const streams = Object.create(null), headers = [], errors = [];
+  let remaining = 16 * 1024 * 1024;
+  const stop = AbortSignal.timeout(2600);
+  const deadline = signal ? AbortSignal.any([signal, stop]) : stop;
+  if (req.discover) {
+    for (const {header, live} of await query.listSessions(deadline)) {
+      if (root(header) && !header.parentSession && !header.isSeeded)
+        headers.push({...info(header),live:!!live});
+    }
+  }
+  const queue = [...new Set(req.sessions || [])].map(sid=>({sid}));
+  if (req.discover) for (const h of headers) {
+    if (h.live && !req.sessions.includes(h.session_id)) queue.push({sid:h.session_id});
+  }
+  const seen = new Set();
+  const content = m => (m?.content || []).filter(b=>b?.type==='text' && typeof b.text==='string')
+    .map(({text})=>({type:'text',text}));
+  async function visit({sid,parent,created,cwd}) {
+    if (!/^session-[\w-]{1,128}$/.test(sid) || seen.has(sid)) return;
+    seen.add(sid);
+    let obs;
+    try {
+      obs = await query.observeSession(sid,{signal:deadline});
+      const h=obs.header;
+      if (h.id!==sid || h.isSeeded || (parent ?
+          h.origin!=='subagent' || h.parentSession!==parent || h.createdAt!==created || h.cwd!==cwd :
+          !root(h) || h.parentSession || h.delegationDepth>0)) throw Error();
+      const events=[];
+      for (const event of obs.events.slice(obs.inheritedEventCount || 0)) {
+        const {seq,time,type,data:d} = event;
+        let data;
+        switch(type) {
+          case 'turn/start': case 'turn/end': data={turn:d.turn};break;
+          case 'user/message':
+            if (d.source?.kind!=='user') continue;
+            data={source:{kind:'user',rpcId:d.source.rpcId},content:content(d)};break;
+          case 'assistant/message': {
+            const parts = content(d.message);
+            const visible = b => b && [undefined,'public','user_visible'].includes(b.visibility)
+              && (b.user_visible === undefined || b.user_visible === true)
+              && (b.hidden === undefined || b.hidden === false)
+              && [undefined,null,'public','final','commentary'].includes(b.channel);
+            if (req.summaries === true && visible(event) && visible(d) && visible(d.message)) {
+              for (const b of d.message.content || []) {
+                if (visible(b) && ['thinking_summary','reasoning_summary'].includes(b.type)
+                    && (b.user_visible === true || ['public','user_visible'].includes(b.visibility))
+                    && typeof b.text === 'string') {
+                  parts.push({type:b.type,visibility:'public',text:b.text});
+                }
+              }
+            }
+            data={message:{content:parts}};
+            break;
+          }
+          case 'request/context': data={model:d.model};break;
+          case 'tool/call': data={callId:d.callId,name:d.name,arguments:d.arguments};break;
+          case 'tool/result': {
+            const m=d.message || {};
+            data={callId:d.callId,exitCode:d.exitCode,truncated:d.truncated,
+              message:{toolCallId:m.toolCallId,toolName:m.toolName,content:content(m),
+                exitCode:m.exitCode,isError:m.isError,truncated:m.truncated}};
+            break;
+          }
+          case 'subagent/catalog':
+            if (!req.children || d.mode==='external') continue;
+            data={childId:d.childId,childCreatedAt:d.childCreatedAt};
+            queue.push({sid:d.childId,parent:sid,created:d.childCreatedAt,cwd:h.cwd});
+            break;
+          default: continue;
+        }
+        const record={seq,time,type,data};
+        remaining-=Buffer.byteLength(JSON.stringify(record));
+        if (remaining<0) throw Error();
+        events.push(record);
+      }
+      streams[sid]={header:{id:sid,origin:h.origin,parentSession:h.parentSession,createdAt:h.createdAt},events};
+    } catch { errors.push(sid); }
+    finally { obs?.[Symbol.dispose]?.(); }
+  }
+  while (queue.length && !deadline.aborted && remaining>0)
+    await Promise.all(queue.splice(0,4).map(visit));
+  return {streams,headers,errors};
+}
+
 // Keep reads independent of agent activation, including for compressed and SQLite sessions.
 export async function control(ctx, req, signal) {
+  if (req.action === 'sessionEvents') return sessionEvents(ctx,req,signal);
   if (req.action === 'workspace') return workspace(ctx, req, signal);
   const query = ctx.get('sessionQuery');
   const offset = req.offset ?? 0, limit = req.limit ?? 30;

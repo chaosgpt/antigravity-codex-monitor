@@ -1,4 +1,6 @@
 // Native DSH session hooks. The local SQLite inbox survives the dispatch socket and process.
+import {trackTree} from './dsh-stop.mjs';
+import {scheduleControls} from './dsh-schedule-control.mjs';
 import {existsSync, realpathSync, lstatSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join, resolve} from 'node:path';
@@ -37,6 +39,9 @@ export function transaction(db, fn) {
 // While a Goal drives the agent only its bound native rounds can report.
 export function isolateGoal(ctx,agent){
   return services.get(ctx)?.isolateGoal(agent) || (()=>{});
+}
+export async function reconcileInbox(ctx,agent) {
+  return services.get(ctx)?.reconcileInbox(agent);
 }
 export function attachAutomation(ctx, agent, req, expected, preset) {
   const handle=services.get(ctx);
@@ -324,12 +329,93 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     // DSH keeps messages already queued for the next turn.
     if(!run.stopping){
       run.stopping=true;
-      try { agent.cancel({kind:'user'},{keepInbox:true}); }
+      try {
+        if (run.tree) {
+          run.tree.cancel();
+          run.settled = run.tree.settle().catch(()=>false).finally(()=>run.tree.close());
+        } else agent.cancel({kind:'user'},{keepInbox:true});
+      }
       catch(e){run.stopping=false;throw e}
     }
-    return {requested:true};
+    return req.action==='scheduleControl' ? {requested:true,settled:run.settled} : {requested:true};
   }
-  const api={stopScheduleTurn,isolateGoal(agent){
+  const controls=scheduleControls({instance,role,session,primary:manager.primary,retired,one,many,write,edit,
+    stop:stopScheduleTurn,active(sid){
+      const agent=ctx.get('agents').get(sid);
+      const run=agent && live.get(agent.session);
+      if(!run?.valid || !run.autonomous || attached.has(agent) || goals.has(agent) ||
+         agent.status==='idle' || !run.slots.length)
+        return agent && agent.status!=='idle' ? {blocked:true,plans:[]} : null;
+      return {key:scheduleStopKey(instance,run.slots),plans:[...new Set(run.slots.map(row=>row[0]))].sort()};
+    }});
+  // A restored inbox may contain a schedule receipt parked by a previous
+  // interruption. Never wake mixed input or synthesize a replacement prompt.
+  async function reconcileInbox(agent) {
+    const sid=agent.session.id, s=session(sid);
+    if(!s || !manager.primary(s) || retired(s) || agent.status!=='idle' ||
+        attached.has(agent) || goals.has(agent) || controls.changing.has(sid))return;
+    const queue=agent.inbox.nextTurn.slice();
+    if(!queue.length || queue.some(m=>!m.id || m.source?.kind!=='schedule'))return;
+    const obsolete=[], valid=[];
+    for(const message of queue){
+      let entries;
+      try { entries=envelope(message); } catch {return}
+      const states=entries.map(([plan,slot])=>{
+        const p=owned(sid,plan);
+        if(!p || !Number.isFinite(slot) || slot>Date.now())return 'unknown';
+        const receipt=one('SELECT state FROM runs WHERE plan=? AND slot=? AND sid=? AND message=?',
+          plan,slot,sid,message.id);
+        if(receipt && ['completed','aborted','failed'].includes(receipt.state))return 'old';
+        if(receipt)return 'unknown';
+        // Desktop does not use the SDK delivery journal. Its owned plan carries
+        // the native lastDelivery. Only discard this exact paused occurrence.
+        if(role==='desktop' && p.status==='paused'){
+          let last;
+          try { last=JSON.parse(p.last); } catch { return 'unknown'; }
+          if(last?.messageId===message.id && last.targetSessionId===sid &&
+             Date.parse(last.scheduledAt)===slot)return 'old';
+        }
+        const proof=one('SELECT 1 FROM deliveries WHERE plan=? AND slot=? AND sid=? AND message=?',
+          plan,slot,sid,message.id);
+        if(!proof)return 'unknown';
+        if(p.status==='paused')return 'old';
+        return ['active','ended'].includes(p.status)?'due':'unknown';
+      });
+      if(states.length && states.every(x=>x==='old'))obsolete.push(message.id);
+      else if(states.length && states.every(x=>x==='due'))valid.push(message.id);
+      else return;
+    }
+    if(agent.status!=='idle' || !manager.primary(s) || ctx.get('agents').get(sid)!==agent)return;
+    for(const id of obsolete)agent.inbox.remove(id);
+    if(valid.length && !agent.inbox.nextStep?.length && agent.inbox.nextTurn.length===valid.length &&
+       agent.inbox.nextTurn.every(m=>valid.includes(m.id)))agent.wake?.();
+  }
+  // Keep exact stop evidence separate from the mutable session and the prompt
+  // ledger. No command text or bridge key is retained.
+  const outcomes={
+    known(request){
+      if (!open()) return false;
+      return !!one('SELECT 1 FROM dispatch_requests WHERE request=?',request) ||
+        !!(one("SELECT 1 FROM sqlite_master WHERE name='dispatch_outcomes'") &&
+           one('SELECT 1 FROM dispatch_outcomes WHERE request=?',request));
+    },
+    release(req){
+      if(!req.automationToken || !open()) return;
+      transaction(db,()=>{
+        if(write('DELETE FROM tickets WHERE token=? AND request=? AND owner=? AND host=? AND instance=?',
+          req.automationToken,req.request,req.owner,role,instance).changes)
+          write('DELETE FROM metadata WHERE key=?','route-ticket/'+req.automationToken);
+      });
+    },
+    save(req,row){
+      if (!open() || !['aborted','completed','withdrawn','failed'].includes(row.state) || row.pending) return;
+      write(`CREATE TABLE IF NOT EXISTS dispatch_outcomes(request TEXT PRIMARY KEY, instance TEXT, owner TEXT,
+        dispatch TEXT, attempt TEXT, sid TEXT, state TEXT, updated INTEGER)`);
+      write('INSERT OR IGNORE INTO dispatch_outcomes VALUES(?,?,?,?,?,?,?,?)',
+        req.request,instance,req.owner,req.dispatch,req.attempt,row.sid||'',row.state,Date.now());
+    }
+  };
+  const api={outcomes,stopScheduleTurn,scheduleControl:controls.apply,reconcileInbox,isolateGoal(agent){
     if(goals.has(agent) || attached.has(agent) || live.has(agent.session))throw Error('Session busy');
     mounted.get(agent)?.();
     mounted.delete(agent);
@@ -463,11 +549,13 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         run.ignore=new Set(isolated?ids.filter(id=>!complete.includes(id)):stale);
         return transaction(db,()=>{
           if(!manager.primary(s))throw Error('scheduled access changed');
+          const held=plan=>controls.changing.get(s.sid)?.ids.has(plan) ||
+            one("SELECT 1 FROM plans WHERE id=? AND sid=? AND status='paused'",plan,s.sid);
           const seen=new Set();
           const accepted=[];
           for(const id of split?[original]:complete){
             const rows=split?found:found.filter(x=>x[3]===id);
-            if(rows.some(([plan,slot])=>seen.has(hash([plan,slot])) ||
+            if(rows.some(([plan,slot])=>held(plan) || seen.has(hash([plan,slot])) ||
                one('SELECT 1 FROM runs WHERE plan=? AND slot=?',plan,slot))){
               run.ignore.add(id);
               continue;
@@ -494,6 +582,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const run=live.get(session);
     if(!run)return;
     run.valid=false;
+    if(!run.stopping)run.tree?.close();
     live.delete(session);
     for(const [id,slot] of run.slots)
       write("UPDATE runs SET state=?,ended=? WHERE plan=? AND slot=? AND instance=? AND state='running'",
@@ -594,6 +683,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       const form=visible?(tools.get('run_code',a)?'program':'native'):'unavailable';
       if(live.has(a.session))finish(a.session,'uncertain');
       run.autonomous=run.slots.length>0 && !user.length;
+      if(run.autonomous)run.tree=trackTree(ctx,a);
       live.set(a.session,run);
       run.disabled=own && current.mode==='off' && !run.slots.length ? 'turn_disabled' :
         (current && user.length && !own) || (!own && user.some(m=>m.source.rpcId &&

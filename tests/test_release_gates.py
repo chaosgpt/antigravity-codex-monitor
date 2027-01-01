@@ -83,7 +83,8 @@ class ReleaseGates(unittest.TestCase):
         c = self.fixture(upgrades.RecoveryTests)
         c.reinstall()
         for name in ("dispatch_worker.py", "monitor_source.py", "ui/app.html", "scripts/dsh-steer.mjs",
-                     "dispatch_notices.py", "scripts/dsh-dispatch.mjs", "terminal_events.py", "mcp_input.py"):
+                     "dispatch_notices.py", "scripts/dsh-dispatch.mjs", "terminal_events.py", "mcp_input.py",
+                     *updates._RUNTIME_2814, *updates._RUNTIME_2815):
             with self.subTest(name=name):
                 p = c.target / name
                 before = p.read_bytes()
@@ -96,19 +97,22 @@ class ReleaseGates(unittest.TestCase):
                 self.assertTrue(manager.runtime_state()["reload_required"])
         self.assertFalse(updates.MonitorUpdates(c.target).runtime_state()["reload_required"])
 
-    def test_2812_rollback_only_requires_reload_in_retained_candidate(self):
+    def test_rollback_only_requires_reload_in_retained_candidate(self):
         c = self.fixture(upgrades.RecoveryTests)
         c.reinstall()
         loaded = updates.MonitorUpdates(c.target)
         manifest = c.target / "plugin.json"
         info = json.loads(manifest.read_bytes())
-        info["version"] = "2.8.12"
-        manifest.write_text(json.dumps(info),encoding="utf8")
-        for rel in ("dispatch_notices.py","terminal_events.py","scripts/dsh-dispatch.mjs","mcp_input.py"):
-            (c.target/rel).unlink()
-        after = loaded.runtime_state()
-        self.assertTrue(after["reload_required"])
-        self.assertNotIn("runtime_error", after)
+        for version, removed in (("2.8.14", updates._RUNTIME_2815), ("2.8.13", updates._RUNTIME_2814),
+                                 ("2.8.12", updates._RUNTIME_2813)):
+            with self.subTest(version=version):
+                info["version"] = version
+                manifest.write_text(json.dumps(info), encoding="utf8")
+                for rel in removed:
+                    (c.target/rel).unlink()
+                after = loaded.runtime_state()
+                self.assertTrue(after["reload_required"])
+                self.assertNotIn("runtime_error", after)
 
     @unittest.skipUnless(os.name == "nt", "Windows filename semantics")
     def test_uppercase_disk_extensions_are_hashed(self):
@@ -425,7 +429,7 @@ stop();console.log(JSON.stringify(seen));"""
     def test_committed_continuation_survives_display_failure_and_retry(self):
         c = self.fixture(continuations.ContinueTests)
         c.parent("one","dsh","session-parent")
-        with patch.object(server,"_panel_context",side_effect=ValueError("readback")), \
+        with patch.object(server,"_panel_context",side_effect=ValueError("readback")) as readback, \
                 patch.object(routing, "executable", return_value="fixture"):
             a = server.continue_monitor_dispatch("one","once",conversation_id="chat")
             b = server.continue_monitor_dispatch("one","once",conversation_id="chat")
@@ -433,7 +437,9 @@ stop();console.log(JSON.stringify(seen));"""
         initial_response, retry_response = (result.model_dump(by_alias=True) for result in (a, b))
         for response in (initial_response, retry_response):
             self.assertIs(response["isError"], False, response["content"])
-            self.assertEqual(response["structuredContent"]["dashboard_error"], "readback")
+            self.assertEqual(response["structuredContent"]["result_kind"], "dispatch_receipt")
+            self.assertNotIn("sessions", response["structuredContent"])
+        readback.assert_not_called()
         first = initial_response["structuredContent"]["dispatch_receipt"]
         retry = retry_response["structuredContent"]["dispatch_receipt"]
         self.assertEqual(first["dispatch_id"], retry["dispatch_id"])

@@ -44,6 +44,13 @@ def _legacy(path):
     return {} if isinstance(data,dict) and data.get("version") == 2 else data
 
 
+def _decode_head(db, sid, raw):
+    data = json.loads(raw)
+    if data.get("total",0) > len(data["turns"]):
+        data["counts"] = dict(db.execute("SELECT anchor,count(*) FROM turns WHERE sid=? GROUP BY anchor", (sid,)))
+    return data
+
+
 @lru_cache(maxsize=48)
 def _committed(path, sid, rev):
     with _index() as db:
@@ -51,16 +58,38 @@ def _committed(path, sid, rev):
         row = db.execute("SELECT snapshot FROM heads WHERE sid=? AND rev=?", (sid,rev)).fetchone()
         if not row:
             return {}
-        data = json.loads(row[0])
-        if data.get("total",0) > len(data["turns"]):
-            data["counts"] = dict(db.execute("SELECT anchor,count(*) FROM turns WHERE sid=? GROUP BY anchor", (sid,)))
-        return data
+        return _decode_head(db, sid, row[0])
 
 
 def _issues(db):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_issues'").fetchone():
         return dict(db.execute("SELECT sid,reason FROM sync_issues"))
     return {}
+
+
+def catalog_heads(ids):
+    """Read committed previews in one transaction. Keep per-owner filtering in live()."""
+    ids = sorted({sid for sid in ids if _id(sid)})
+    if len(ids) < 2:
+        return {}
+    heads = {}
+    try:
+        with _index() as db:
+            db.execute("BEGIN")
+            issues = _issues(db)
+            for start in range(0, len(ids), 300):
+                batch = ids[start:start+300]
+                slots = ",".join("?" for _ in batch)
+                for sid, raw in db.execute(f"""SELECT sid,snapshot FROM heads
+                        WHERE sid IN ({slots}) AND NOT EXISTS
+                        (SELECT 1 FROM removed WHERE removed.sid=heads.sid)""", batch):
+                    data = _decode_head(db, sid, raw)
+                    if not data.get("pending_history"):
+                        heads[sid] = dict(data, sync_issue=issues[sid]) if issues.get(sid) else data
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    # Removed, missing and pending heads use the usual removal and legacy checks.
+    return heads
 
 
 def _snapshot(sid):
@@ -155,11 +184,11 @@ def forget_owner(owner):
     _committed.cache_clear()
 
 
-def live(owner, sid, *, requests=None):
+def live(owner, sid, *, requests=None, heads=None):
     if not _id(sid):
         return {}
     try:
-        data = _snapshot(sid)
+        data = heads[sid] if heads and sid in heads else _snapshot(sid)
         if not isinstance(data, dict):
             return {}
         current = data.get("conversation") == owner
@@ -322,10 +351,10 @@ def stop_schedule_turn(dispatch, token, scope):
     return {"requested": True}
 
 
-def merge(group, sid, traces):
+def merge(group, sid, traces, *, heads=None):
     did, row, turn = group[-1]
     seen = {traces[did].get("dsh_request") for did, _, _ in group}
-    snapshot = live(row["conversation"], sid, requests=seen)
+    snapshot = live(row["conversation"], sid, requests=seen, heads=heads)
     # A late native receipt may repair a disconnected display, never trigger a second prompt.
     last = traces[did]
     events = snapshot.get("turns", [])
@@ -380,6 +409,7 @@ def merge(group, sid, traces):
             turn["can_continue"] = False
         turn.pop("compact_action", None)
         turn["dsh_external_running"] = True
+        turn["dsh_external_started_ms"] = events[-1].get("time")
         token = _schedule_token(snapshot, row["conversation"], sid, group[-1][0])
         if token:
             turn["dsh_schedule_token"] = token
@@ -547,3 +577,49 @@ def run(did, ticket):
             (json.dumps(item), routing.now_ms(), did, ticket),
         )
     return {k: v for k, v in item.items() if k in ("state", "error")}
+
+
+def schedule_control(owner, dispatch, scope="inspect", *, ids=None, revision="", operation=""):
+    """Use a scoped dispatch, never an arbitrary native session or another scheduler."""
+    import dsh_automation
+    routing.identity(owner)
+    routing.identity(dispatch)
+    if scope not in ("inspect","schedule_turn","pause_schedules","pause_and_stop"):
+        raise ValueError("Invalid schedule operation.")
+    if scope != "inspect":
+        routing.identity(operation)
+        if not isinstance(revision,str) or not re.fullmatch("[0-9a-f]{64}",revision):
+            raise ValueError("Read the current schedule control revision first.")
+        if (not isinstance(ids,list) or len(ids)>100 or any(not isinstance(k,str) or not 0<len(k)<=256 for k in ids)
+                or len(set(ids))!=len(ids) or bool(ids)!=(scope!="schedule_turn")):
+            raise ValueError("Specify the exact schedule IDs to pause.")
+    with routing.connection() as db:
+        job=db and db.execute("""SELECT * FROM jobs WHERE conversation=? AND id=? AND executor='dsh'
+            AND status IN ('completed','aborted','failed')""",(owner,dispatch)).fetchone()
+        if not job:
+            raise ValueError("Select a finished DSH dispatch in this chat.")
+        sid=routing.continuation_session("dsh",json.loads(job["trace"]),job["native_session_id"],job["resume"])
+        head=sid and routing.native_session_head(db,"dsh",sid)
+        if not head or head["id"]!=dispatch:
+            raise ValueError("Use the latest dispatch for this session.")
+    with dsh_automation.ledger() as db:
+        binding=db and db.execute("SELECT host,generation FROM sessions WHERE sid=? AND owner=?",(sid,owner)).fetchone()
+    if not binding or binding["host"] not in ("sdk","desktop"):
+        raise ValueError("No schedules controlled by this chat.")
+    host=dsh_native.descriptor() if binding["host"]=="desktop" else dsh_automation.sdk_descriptor()
+    if (not host or host.get("role")!=binding["host"] or host.get("instance")!=binding["generation"]
+            or host.get("scheduleControl")!=1):
+        raise ValueError("Original scheduler offline or outdated. Refresh the original DSH host.")
+    request=dict(action="scheduleControl",scope=scope,owner=owner,dispatch=dispatch,sid=sid,
+                 ids=sorted(ids or []),revision=revision,operation=operation,instance=host["instance"],host=host)
+    try:
+        rows=list(dsh_native.desktop_rows(request,timeout=5 if scope=="inspect" else 15))
+    except (OSError,ValueError,RuntimeError) as exc:
+        raise ValueError("Schedule result unconfirmed. Check status with the same operation ID.") from exc
+    if not rows or not rows[-1].get("ok"):
+        error=next((str(r.get("message","")) for r in rows if r.get("type")=="error"),"")
+        raise ValueError(error[:240] or "Schedule changed. Refresh before retrying.")
+    for row in rows:
+        if row.get("type")=="result" and isinstance(row.get("data"),dict):
+            return row["data"]
+    raise ValueError("Schedule result unavailable.")

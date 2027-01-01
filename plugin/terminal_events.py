@@ -55,6 +55,10 @@ def delivery(db, dispatch):
         JOIN jobs j ON j.id=a.dispatch AND j.conversation=a.owner AND j.attempt_id IS a.attempt AND j.status=a.status
         WHERE a.dispatch=? ORDER BY a.rowid DESC LIMIT 1""", (dispatch,)).fetchone()
     if row is None:
+        if ("event_outbox" in tables and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone()
+                and db.execute("""SELECT 1 FROM event_watches w JOIN jobs j ON j.id=w.dispatch
+                    WHERE w.dispatch=? AND w.dirty AND j.status IN ('aborted','failed','completed')""",(dispatch,)).fetchone()):
+            return dict(state='staging',batch='',reason='')
         return None
     quiet, batch, attempted, confirmed = row
     state = ('delivered' if confirmed else 'confirming' if attempted else 'queued' if attempted == 0
@@ -89,7 +93,7 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
-def _initial_timer_receipt(owner, artifacts, did):
+def _initial_timer_receipt(owner, artifacts, did, attempt=None):
     """Make the advertised file readable before the first scheduled wake."""
     import dispatch_status
     import event_followup
@@ -101,11 +105,57 @@ def _initial_timer_receipt(owner, artifacts, did):
         # A late hook must not replace an existing receipt, re-arm a timer,
         # claim delivery or publish another conversation's result.
         if (path.is_symlink() or path.exists() or event_followup.watched(db, did)
-                or not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (did, owner)).fetchone()):
+                or not db.execute("""SELECT 1 FROM jobs WHERE id=? AND conversation=?
+                    AND (? IS NULL OR attempt_id=?)""", (did, owner, attempt, attempt)).fetchone()):
             return
         snapshot = dispatch_status.summary(owner, did, db=db, reconcile=False)
         followup_hook.register_directory(db, owner, artifacts)
         followup_hook.save_receipt(artifacts, did, snapshot, db=db)
+
+
+def _batch_receipts(owner, artifacts, args):
+    import batch_dispatch
+
+    batch = args.get('batch_id')
+    if not routing.is_identity(batch) or not routing.database().is_file():
+        return
+    try:
+        request = batch_dispatch._digest([args.get('tasks'), args.get('followup_mode','auto')])
+    except (ValueError, TypeError, RecursionError):
+        return
+    import dispatch_status
+    import event_followup
+    # One ownership check and one directory registration for the whole hook.
+    # Serialize with deletes and terminal writers. Never wait for a timer file.
+    with routing.connection(True, timeout=1) as db:
+        if not batch_dispatch.installed(db):
+            return
+        rows = db.execute("""SELECT b.did,b.attempt,j.executor,j.updated,j.status,j.interaction_revision,
+                json_extract(j.trace,'$.batch_launch') AS stage
+            FROM dispatch_batch_items b JOIN dispatch_batches a ON b.owner=a.owner AND b.batch=a.batch
+            JOIN jobs j ON j.id=b.did AND j.attempt_id=b.attempt AND j.conversation=b.owner
+            WHERE b.owner=? AND b.batch=? AND a.request=? ORDER BY b.position""", (owner,batch,request)).fetchall()
+        registered = False
+        for row in rows:
+            did = row["did"]
+            path = artifacts / followup_hook.receipt_filename(did)
+            if path.is_symlink() or path.exists() or event_followup.watched(db,did):
+                continue
+            try:
+                if not registered:
+                    followup_hook.register_directory(db,owner,artifacts)
+                    registered = True
+                if row["status"] == "running" and row["stage"] in ("queued","starting") and not row["interaction_revision"]:
+                    snapshot = dict(dispatch_id=did,attempt_id=row["attempt"],conversation_id=owner,
+                        executor=row["executor"],status="running",launch_state=row["stage"],
+                        updated_ms=row["updated"],interaction_state="running",pending_questions=[],
+                        native_session_id=None,can_resume=False)
+                else:
+                    snapshot = dispatch_status.summary(owner,did,db=db,reconcile=False)
+                followup_hook.save_receipt(artifacts,did,snapshot,db=db,initial=True)
+            except (OSError,ValueError,sqlite3.Error):
+                # A later scheduled read can regenerate this item by ID.
+                continue
 
 
 def observe_tool(event, owner, server, artifacts):
@@ -141,16 +191,20 @@ def observe_tool(event, owner, server, artifacts):
             return
     else:
         return
-    if tool not in ('open_codex_monitor', 'continue_monitor_dispatch', 'get_dispatch_status'):
+    if tool not in ('open_codex_monitor', 'open_codex_monitor_batch', 'continue_monitor_dispatch', 'get_dispatch_status'):
         return
     if (args.get('conversation_id', owner) != owner or args.get('origin', 'agent') == 'panel'
             or args.get('final_message_offset') is not None
             or args.get('final_message_limit') is not None):
         return
     result = _object(event.get('toolResult') or event.get('toolResponse') or event.get('result'))
-    if result.get('isError') or result.get('error') or result.get('truncated'):
+    if result.get('isError') or result.get('error') or (result.get('truncated') and tool != 'open_codex_monitor_batch'):
         return
     body = _object(result.get('structuredContent', result))
+    if tool == 'open_codex_monitor_batch':
+        if body.get('conversation_id', owner) == owner and not body.get('error') and not body.get('dashboard_error'):
+            _batch_receipts(owner, artifacts, args)
+        return
     # Some desktop versions return only display text. The host-bound chat
     # and its own database, never that text, determine file ownership/content.
     if (tool in ('open_codex_monitor', 'continue_monitor_dispatch')
@@ -306,7 +360,8 @@ def claim(db, owner, row, artifacts):
         if len(rows) + len(stopped) > 1:
             batch = hashlib.sha256(json.dumps([owner, [r[0] for r in rows+stopped]]).encode()).hexdigest()
             entries = [dict(event_id=eid, dispatch_id=did, attempt_id=attempt, status=status,
-                            receipt=followup_hook.receipt_filename(did), requested_abort=ix>=len(rows))
+                            receipt=followup_hook.batch_receipt_filename(artifacts, did, status, attempt),
+                            requested_abort=ix>=len(rows))
                        for ix,(eid,did,attempt,status,_) in enumerate(rows+stopped)]
             counts = {s: sum(r['status'] == s for r in entries) for s in sorted(followup_hook.TERMINAL)}
             index = filename(batch)

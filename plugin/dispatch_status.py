@@ -24,11 +24,16 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
             row = db.execute(f"""SELECT executor,status,cwd,resume,started,updated,{native_fields},{lineage},{launch} AS launch_model,
                 {attempt} AS attempt_id, json_extract(trace,'$.handoff_from') AS handoff_from,
                 json_extract(trace,'$.workdir') AS workdir, json_extract(trace,'$.model') AS trace_model,
-                json_extract(trace,'$.goal') AS goal,
+                json_extract(trace,'$.model_inherited') AS model_inherited,
+                json_extract(trace,'$.goal') AS goal, json_extract(trace,'$.batch_launch') AS launch_state,
                 json_extract(trace,'$.transport_kind') AS dsh_transport,
                 json_extract(trace,'$.dsh_approval_policy') AS dsh_approval_policy,
                 json_extract(trace,'$.dsh_read_only_hint') AS dsh_read_only_hint,
                 json_extract(trace,'$.dsh_request') AS dsh_request,
+                json_extract(trace,'$.dsh_stop') AS dsh_stop,
+                json_extract(trace,'$.dsh_delivery') AS dsh_delivery,
+                json_extract(trace,'$.dsh_wait') AS dsh_wait,
+                {"cancel_requested" if version >= 6 else "0"} AS stopping,
                 coalesce({registered}json_extract(trace,'$.session_id'),'') AS session_id,
                 {interaction} AS interaction_revision,
                 coalesce(json_extract(trace,'$.worker'), json_extract(trace,'$.launch_pid')) AS pid,
@@ -126,7 +131,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
         job = _job(conversation, dispatch_id, page=page)
     terminal = job["status"] in ("completed", "aborted", "failed")
     model = job["trace_model"] if job["executor"] in ("dsh", "omp") else None
-    source = "recorded" if model else None
+    source = ("inherited" if job["model_inherited"] else "recorded") if model else None
     reply = job["reply"] or ""
     if terminal and job["session_id"] and job["started"]:
         if job["executor"] == "codex":
@@ -136,8 +141,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                 source = "recorded" if model else None
                 reply = reply or turn.get("final_message") or ""
         elif job["executor"] == "dsh" and not model:
-            model = run_models.dsh(job, {"session_id": job["session_id"]})[0] or None
-            source = "recorded" if model else None
+            details = run_models.dsh_details(job, {"session_id": job["session_id"]})
+            model = details[0] or None
+            source = ("inherited" if details[4] else "recorded") if model else None
     if not model and job["launch_model"] and job["executor"] == "codex":
         model, source = job["launch_model"], "launch"
     native = job["session_id"] or None
@@ -151,6 +157,20 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   handoff_from=job["handoff_from"] if native and native != job["handoff_from"] else None,
                   model=model, model_source=source, workdir=job["workdir"] or job["cwd"] or None,
                   updated_ms=job["updated"])
+    if job["executor"] == "dsh":
+        if job["launch_state"]:
+            result["launch_state"] = job["launch_state"]
+        if job["dsh_delivery"]:
+            delivery = job["dsh_delivery"]
+            if terminal and delivery in ("prepared","opened"):
+                delivery = "unknown"
+            result["dsh_delivery"] = delivery
+        if job["dsh_stop"] or (job["stopping"] and not terminal):
+            result["stop_state"] = job["dsh_stop"] or "stopping"
+            if not terminal:
+                result.update(can_resume=False, resume_unavailable_reason=localize("中止未确认，仍可能写入文件"))
+        elif job["dsh_wait"] and not terminal:
+            result["waiting_for_idle"] = json.loads(job["dsh_wait"])
     if job.get("dispatch_notices"):
         result["dispatch_notices"] = job["dispatch_notices"]
     with (nullcontext(db) if db is not None else routing.connection()) as workspace_db:
@@ -198,6 +218,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
     # Notification bookkeeping must not invalidate an optimistic continuation.
     if job.get("terminal_delivery"):
         result["terminal_delivery"] = job["terminal_delivery"]
+        if db is None and reconcile and job["terminal_delivery"]["state"] in ("queued","confirming","staging"):
+            import event_followup
+            result["delivery_service"] = event_followup.listener_status()
     if terminal and paged:
         part = job["reply_page"] if job["reply"] else reply[final_message_offset:final_message_offset + final_message_limit]
         result.update(final_message=part, final_message_offset=final_message_offset,
@@ -212,7 +235,7 @@ def schedule_revision(status):
     latest = status.get("dsh_latest_turn")
     if not latest or latest["source"] != "schedule" or not status["can_resume"]:
         return None
-    lock = {k: v for k, v in status.items() if k != "revision"}
+    lock = {k: v for k, v in status.items() if k not in ("revision","terminal_delivery","delivery_service")}
     lock["dsh_latest_turn"] = {k: latest[k] for k in ("source", "seq", "time")}
     return hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest()
 

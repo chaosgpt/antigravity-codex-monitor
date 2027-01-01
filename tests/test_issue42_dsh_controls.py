@@ -313,6 +313,28 @@ assert.deepEqual(resolvedCalls, [['magpie', 'claude-opus-4'], ['deepseek-officia
                                                                conversation_id="chat", fallback="continue"))
         self.assertTrue(replay["structuredContent"]["steer_receipt"]["replayed"])
 
+    def test_panel_steer_feedback_is_scoped_to_current_attempt(self):
+        self.seed_job("steer-panel", executor="codex", sid=None, status="running")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET attempt_id='try-1',transport_kind='codex_exec' WHERE id='steer-panel'")
+
+        def turn():
+            sessions = []
+            routing.merge_sessions(sessions, 10, (), lambda p: ("k", p, "proj", False), str, "chat")
+            return sessions[0]["turns"][0]
+
+        with patch.object(routing, "reap_interrupted"):
+            for key, origin in (("one","panel"), ("two","panel"), ("agent","agent")):
+                routing.submit_steer("chat", "steer-panel", key, "private", origin=origin)
+        self.assertEqual(turn()["transport_kind"], "codex_exec")
+        self.assertEqual(turn()["panel_steer"], {"steer_id":"two", "delivery_state":"accepted"})
+        routing.mark_steer_delivered("one")
+        routing.mark_steer_failed("two", "internal error")
+        self.assertEqual(turn()["panel_steer"], {"steer_id":"two", "delivery_state":"failed"})
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET attempt_id='try-2' WHERE id='steer-panel'")
+        self.assertNotIn("panel_steer", turn())
+
     def test_feature3_codex_live_steer_and_http_endpoint(self):
         fake_codex = self.root / "fake_codex.py"
         fake_codex.write_text("""import json, sys
@@ -705,7 +727,7 @@ onDispose();
         self.assertNotIn('id="full-access-note"', html)
         self.assertNotIn('id="live-pill"', html)
         self.assertNotIn('id="menu-access-note"', html)
-        self.assertIn("输入插队补充指令，将在下一步介入…", en)
+        self.assertIn("输入补充指令…", en)
         self.assertIn("插队已送达", en)
         self.assertIn('data-origin="', html)
         self.assertIn("dispatcher_model", html)

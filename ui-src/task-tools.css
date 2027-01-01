@@ -327,29 +327,30 @@
   cursor: pointer;
   font: 400 13px/1.5 var(--sans);
 }
-.workspace-check input {
+:where(.workspace-check,.cli-auto,.workspace-warning,#session-access,#approval-content,.iw-session) input[type=checkbox] {
   flex: none;
   width: 16px;
   height: 16px;
   margin: 0;
   border: 1px solid color-mix(in srgb, var(--ink-2) 55%, var(--border));
-  border-radius: 4px;
+  border-radius: 5px;
   background: var(--surface);
   cursor: pointer;
   appearance: none;
-  display: grid;
+  display: inline-grid;
   place-items: center;
+  &:disabled { opacity:.55; cursor:default }
+  &:is(:checked,:indeterminate) { background: var(--action); border-color: transparent; }
+  &:checked::after {
+    content: '';
+    width: 4px;
+    height: 8px;
+    border: solid var(--on-action);
+    border-width: 0 1.7px 1.7px 0;
+    transform: translateY(-1px) rotate(45deg);
+  }
+  &:indeterminate::after { content: ''; width: 8px; height: 2px; background: var(--on-action); }
 }
-.workspace-check input:is(:checked,:indeterminate) { background: var(--action); border-color: transparent; }
-.workspace-check input:checked::after {
-  content: '';
-  width: 4px;
-  height: 8px;
-  border: solid var(--on-action);
-  border-width: 0 1.7px 1.7px 0;
-  transform: translateY(-1px) rotate(45deg);
-}
-.workspace-check input:indeterminate::after { content: ''; width: 8px; height: 2px; background: var(--on-action); }
 .dsh-info {
   display: inline-grid;
   place-items: center;
@@ -407,8 +408,10 @@
   outline: 2px solid var(--clay); outline-offset: 2px;
 }
 @media (forced-colors: active) {
-  .workspace-check input { appearance: auto; }
-  .workspace-check input::after { display: none; }
+  :where(.workspace-check,.cli-auto,.workspace-warning,#session-access,#approval-content,.iw-session) input[type=checkbox] {
+    appearance: auto;
+    &::after { display: none; }
+  }
 }
 @media (max-width: 370px) {
   html[lang='en'] #dsh-group:has(.picker-badge) { font-size: 12px; padding-inline: 9px; gap: 4px; }
@@ -558,3 +561,18 @@
 .dsh-reader { scroll-margin-top:10px; }
 .dsh-reader-pages { display:flex; flex-wrap:wrap; gap:6px; margin-block:6px; }
 .dsh-reader-pages .older-events { margin:0; width:auto; }
+
+.history-pager { flex-wrap: wrap; padding: 4px 0; gap: 2px 8px; font-variant-numeric: tabular-nums; }
+.history-pager .history-more { min-width: auto; padding-inline: 7px; line-height: 26px; color: var(--ag-accent); }
+#deck-pages .history-pager { padding: 0 0 4px; justify-content: flex-start; }
+#multi-task-deck .mt-deck-head { flex-wrap: wrap; }
+#multi-task-deck #multi-deck-summary { flex: 1 0 80px; }
+#multi-task-deck .session-owner { max-width: 35%; }
+.receipt-policy { font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+
+/* Skip layout of offscreen task bodies while retaining the real buttons,
+   focus order and scrollbar geometry on long pages. */
+.mt-card, .conversation-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 52px;
+}

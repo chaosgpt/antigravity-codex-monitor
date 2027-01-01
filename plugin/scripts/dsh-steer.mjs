@@ -107,10 +107,11 @@ export function watchSteer(ctx,dir,attempt,rootAgent,rpcId,current=()=>true) {
       }
       messages.sort((a,b) => (a.rec.sequence ?? 0) - (b.rec.sequence ?? 0));
       for (const {file, rec, key} of messages) {
-        if (!rootAgent) return;
+        if (!rootAgent || !current()) return;
         const mode = rec.delivery_mode === 'followup' ? 'followup' : 'steer';
         if (!delivered.has(rec.steer_id)) {
           const msg = await makeUserMessage(rec.message);
+          if(!current()) return;
           if(rpcId) msg.source={kind:'user',rpcId};
           if (rec.peer) {
             // Never interrupt a task to deliver a reminder. A thrown exception

@@ -25,7 +25,7 @@ def scenario(ready, queues, requests, cwd):
         tree=cwd.parent/'worktrees'/uuid.uuid4().hex[:24]
         tree.parent.mkdir()
         subprocess.run(['git','-C',str(cwd),'worktree','add','--detach',str(tree),'HEAD'],check=True)
-    if mode in ('inflight','busy'):
+    if mode in ('inflight','busy','withdraw'):
         import native_schedulers as n, threading
         handle=n.MockDshMessagesHandler.do_POST
         released=threading.Event()
@@ -33,8 +33,9 @@ def scenario(ready, queues, requests, cwd):
             def do_POST(self):
                 if self.path.endswith('messages') and len(requests[first])==2 and not released.is_set():
                     released.set()
-                    if mode=='busy':
-                        time.sleep(4)
+                    if mode in ('busy','withdraw'):
+                        import os
+                        time.sleep(int(os.environ.get('MONITOR_TEST_BUSY_SECONDS',4)))
                     else:
                         time.sleep(7)
                         return
@@ -59,7 +60,7 @@ def scenario(ready, queues, requests, cwd):
                     (descriptor['instance'],req['automationToken']))
             chosen=descriptor
         assert chosen['instance'] == descriptor['instance']
-        turns = list(native.desktop_rows(dict(req, host=chosen), timeout=45))
+        turns = list(native.desktop_rows(dict(req, host=chosen), timeout=155 if mode=="busy" else 45))
         if mode=='busy' and sid:
             assert sum(row.get('status')=='waiting_for_idle' for row in turns)==1, turns[-4:]
             assert sum(row['type']=='accepted' and row.get('request')==req['request'] for row in turns)==1, turns[-4:]
@@ -268,7 +269,7 @@ def scenario(ready, queues, requests, cwd):
         assert initial=={p['id'] for p in plans()} and len(requests[first])==before+1
         assert next(p for p in plans() if p['id']==keep['id'])['status']=='paused'
         print('PASS native project move with one active and one paused, interrupted after COMMIT, original slot once')
-    elif mode=='busy':
+    elif mode in ('busy','withdraw'):
         # A write-mode schedule, no standing permission. Ask the host to resume
         # mid-occurrence and verify exactly one admission after the scheduled turn.
         from unittest.mock import patch
@@ -291,6 +292,29 @@ def scenario(ready, queues, requests, cwd):
             call('notify_commander',dict(message='file exported',target=target),preset),'schedule complete','resume complete'])
         assert released.wait(28)
         assert plans()[0]['execution']=='running'
+        if mode=='withdraw':
+            import dsh_control
+            did,attempt=uuid.uuid4().hex,uuid.uuid4().hex
+            job=dict(conversation=owner,id=did,attempt_id=attempt)
+            req=dict(action='run',request=uuid.uuid4().hex,session=sid,monitorResume=True,
+                     attempt=attempt,dispatch=did,owner=owner,agent=preset,effort='low',cwd=str(cwd),
+                     sandbox=level,permission=level,prompt='withdrawn-marker',noSubagents=True)
+            chosen=auto.prepare(job,req,host if first=='desktop' else None)
+            trace=dict(dsh_host=dict(role=first,instance=chosen['instance'],stop=True),
+                       session_id=sid,dsh_request=req['request'])
+            rows=native.desktop_rows(dict(req,host=chosen),timeout=25)
+            first_row=next(rows)
+            assert first_row.get('status')=='waiting_for_idle' and first_row['waitMs']==120000,first_row
+            assert dsh_control.verify_stop(job,trace)=='withdrawn',trace
+            assert not any(row['type']=='accepted' for row in rows)
+            with auto.ledger() as db:
+                assert not db.execute("SELECT 1 FROM tickets WHERE token=?",(req['automationToken'],)).fetchone()
+                assert not db.execute("SELECT 1 FROM dispatch_requests WHERE request=?",(req['request'],)).fetchone()
+            wait(lambda: plans()[0]['execution']=='completed',35)
+            assert marker.read_text().strip()=='scheduled result'
+            assert all('withdrawn-marker' not in json.dumps(x['messages']) for x in requests[first])
+            print('PASS',first,preset,'withdrawn waiter, no ticket or prompt, scheduled write finished')
+            return
         run(host,sid,sandbox=level,prompt='busy-resume-marker')
         assert marker.read_text().strip()=='scheduled result'
         assert len(requests[first])==6, len(requests[first])

@@ -149,6 +149,9 @@ def installed_version(root):
 
 
 _RUNTIME_2813 = ["dispatch_notices.py", "terminal_events.py", "scripts/dsh-dispatch.mjs", "mcp_input.py"]
+_RUNTIME_2814 = ["scripts/dsh-schedule-control.mjs", "scripts/dsh-stop.mjs"]
+_RUNTIME_2815 = ["tool_loading.py", "tool_diagnostics.py", "history_page.py", "batch_dispatch.py", "batch_launcher.py",
+                 "session_cursor.py","session_query.py","session_events.py","session_peers.py"]
 RUNTIME_FILES = """
 _yaml/__init__.py _yaml/composer.py _yaml/error.py _yaml/events.py _yaml/nodes.py _yaml/parser.py
 _yaml/reader.py _yaml/resolver.py _yaml/scanner.py _yaml/tokens.py cli_updates.py codex_app_server.py
@@ -166,7 +169,7 @@ scripts/monitor-view/bridge.mjs scripts/monitor-view/client.js scripts/monitor-v
 scripts/monitor-view/remote.mjs scripts/monitor-view/sync.mjs scripts/run-codex.ps1 scripts/run-codex.sh
 scripts/supervise_codex.py server.py session_export.py sidecars/followup/sidecar.json state_payload.py
 ui/app.html updates.py windows_job.py workspace_names.py
-""".split() + _RUNTIME_2813
+""".split() + _RUNTIME_2813 + _RUNTIME_2814 + _RUNTIME_2815
 
 
 def missing_runtime(root):
@@ -175,11 +178,14 @@ def missing_runtime(root):
     for folder in ("_yaml", "scripts", "scripts/monitor-view", "sidecars", "sidecars/followup", "ui"):
         if (root / folder).is_symlink():
             return folder
-    # A still-loaded candidate may observe a complete v2.8.12 rollback.
-    # Report the version change as a reload, not a damaged installation.
-    rolled_back = installed_version(root) == "2.8.12"
+    # A loaded candidate can observe a complete older runtime after rollback.
+    version = installed_version(root)
     for rel in RUNTIME_FILES:
-        if rolled_back and rel in _RUNTIME_2813:
+        if version_number(version) < (2, 8, 15) and rel in _RUNTIME_2815:
+            continue
+        if version in ("2.8.12", "2.8.13") and rel in _RUNTIME_2814:
+            continue
+        if version == "2.8.12" and rel in _RUNTIME_2813:
             continue
         path = root / rel
         if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
@@ -187,8 +193,9 @@ def missing_runtime(root):
     return ""
 
 
-def runtime_build(root):
-    """Read current bytes. An in-place edit may preserve all Windows stat fields."""
+def runtime_build(root, *, cache=None):
+    """Explicit checks always read current bytes, including same-stat Windows edits."""
+    refreshed = {}
     digest = hashlib.sha256()
     try:
         if (version_number(installed_version(root)) >= (2, 8, 8) or
@@ -214,9 +221,18 @@ def runtime_build(root):
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                key = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                part = cache.get(key) if cache is not None else None
+                if part is None:
+                    part = hashlib.sha256(path.read_bytes()).digest()
+                if cache is not None:
+                    refreshed[key] = part
+                digest.update(part)
     except OSError:
         return ""  # The caller must not treat an unreadable build as verified.
+    if cache is not None:
+        cache.clear()
+        cache.update(refreshed)
     return digest.hexdigest()[:24]
 
 
@@ -416,6 +432,12 @@ def running_dispatches(db, log, *, include_legacy=True):
             trace = json.loads(raw)
             if not isinstance(trace, dict) or not isinstance(updated, (int, float)):
                 raise ValueError("Invalid running Monitor task")
+            if trace.get("batch_launch") in ("queued", "starting"):
+                return True
+            if trace.get("dsh_host") and trace.get("sending_prompt"):
+                # The client can die before the bridge settles its subagents.
+                # Only the reaper can release a bridged writer after verification.
+                return True
             pid = trace.get("worker") or trace.get("launch_pid")
             if pid is not None and (type(pid) is not int or not 0 < pid <= 0x7fffffff):
                 raise ValueError("Invalid Monitor worker ID")
@@ -464,6 +486,71 @@ def idle_dispatches(home, *, timeout=12, include_legacy=True):
             yield
 
 
+class DirectoryChanges:
+    """Nonblocking Windows subtree notification. No worker thread or event queue."""
+    def __init__(self):
+        self.handle = None
+        self.identity = None
+
+    def close(self):
+        if self.handle:
+            self.kernel.FindCloseChangeNotification(self.handle)
+            self.handle = None
+
+    def __del__(self):
+        self.close()
+
+    def quiet(self, root):
+        if os.name != "nt":
+            return False
+        import ctypes
+        from ctypes import wintypes as wt
+        try:
+            st = root.stat()
+            identity = (root, st.st_dev, st.st_ino)
+            if self.handle and self.identity == identity:
+                result = self.kernel.WaitForSingleObject(self.handle, 0)
+                if result == 258:  # WAIT_TIMEOUT
+                    return True
+                if result == 0 and self.kernel.FindNextChangeNotification(self.handle):
+                    return False
+            self.close()
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.FindFirstChangeNotificationW.restype = wt.HANDLE
+            # Names, directory replacement, attributes, size, writes and security.
+            handle = kernel.FindFirstChangeNotificationW(str(root), True, 0x11f)
+            if handle and handle != wt.HANDLE(-1).value:
+                self.kernel, self.handle, self.identity = kernel, wt.HANDLE(handle), identity
+        except (OSError, AttributeError):
+            self.close()
+        return False
+
+
+class RuntimeProbe:
+    """Bounded fast path for periodic checks only. A missing watch fails open to a full read."""
+    def __init__(self):
+        self.watch = DirectoryChanges()
+        self.parts = {}
+        self.checked = float("-inf")
+        self.build = ""
+
+    def read(self, root, now):
+        audit = now - self.checked >= 60 or now < self.checked
+        if os.name == "nt":
+            # Arm before reading. A concurrent edit will invalidate the next sample.
+            if self.watch.quiet(root) and self.build and not audit:
+                return self.build
+            self.build = runtime_build(root)
+            self.checked = now
+        else:
+            # POSIX ctime changes even if an editor restores mtime and size.
+            if audit:
+                self.parts.clear()
+                self.checked = now
+            self.build = runtime_build(root, cache=self.parts)
+        return self.build
+
+
 class MonitorUpdates:
     def __init__(self, root):
         self.root = root
@@ -471,6 +558,7 @@ class MonitorUpdates:
         self.loaded_build = runtime_build(root) if self.loaded_version else ""
         self._polled_at = float("-inf")
         self._runtime = None
+        self._probe = RuntimeProbe()
         self._runtime_lock = threading.Lock()
         self.check_lock = threading.Lock()
         self.checked_at = float("-inf")
@@ -478,8 +566,7 @@ class MonitorUpdates:
         self.check_error = ""
 
     def runtime_state(self, *, poll=False):
-        # Only coalesce frequent panel polls. Explicit health/update checks,
-        # dispatch admission and the sidecar always read fresh bytes.
+        # Explicit update and dispatch checks always read fresh bytes.
         with self._runtime_lock:
             return self._runtime_state(poll)
 
@@ -499,9 +586,15 @@ class MonitorUpdates:
             except OSError:
                 pass
         if (poll and installed and not recovery and now - self._polled_at < 3 and self._runtime is not None
+                and "tool_loading" in self._runtime
                 and self._runtime["installed_version"] == installed):
             return self._runtime
-        build = runtime_build(self.root) if installed else ""
+        if poll:
+            build = self._probe.read(self.root, now) if installed else ""
+        else:
+            self._probe.build = ""
+            self._probe.parts.clear()
+            build = runtime_build(self.root) if installed else ""
         if installed and installed_version(self.root) != installed:
             installed = build = ""  # The manifest changed while we were reading.
         # A missing or malformed manifest must not look like an unchanged
@@ -512,6 +605,13 @@ class MonitorUpdates:
         result = dict(installed_version=installed, loaded_version=self.loaded_version,
                       installed_build=build, loaded_build=self.loaded_build, reload_required=changed,
                       custom_fork=True)
+        if poll and not error and version_number(installed) >= (2, 8, 15) and not (__package__ or "").endswith("_monitor_boot"):
+            # The embedded panel and the independent dashboard share this local heartbeat.
+            if __package__:
+                from .tool_loading import local_status
+            else:
+                from tool_loading import local_status
+            result["tool_loading"] = local_status(self.root)
         if error:
             result["runtime_error"] = error
             if affected:

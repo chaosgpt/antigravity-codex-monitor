@@ -1,5 +1,4 @@
 """Local confirmation, dispatch receipt preferences and panel actions."""
-import json
 import subprocess
 import sys
 
@@ -25,13 +24,13 @@ finally:
 print('yes' if ok else 'no')
 """
     try:
-        title = "Monitor · Workspace" if workspace else "Monitor · DSH"
+        title = "Monitor · Workspace" if workspace else "Monitor"
         proc = subprocess.run([sys.executable, '-I', '-c', helper, title], input=message.encode('utf-8'),
                               capture_output=True, timeout=240, creationflags=dsh_native.FLAGS)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("A local interactive confirmation is required. No authorization issued.") from exc
     if proc.returncode or proc.stdout.strip() != b'yes':
-        raise ValueError(routing.localize("未确认工作区更改。") if workspace else "DSH notification authorization declined.")
+        raise ValueError(routing.localize("未确认工作区更改。") if workspace else "Monitor confirmation declined.")
 
 
 def panel(owner):
@@ -103,7 +102,7 @@ def panel_capabilities(db, owner):
     prefs = preferences(db,owner)
     live = event_followup.available(db,owner) and event_followup.requested_mode() != 'timer'
     try:
-        live = live and json.loads((routing.database().parent/'.monitor-listener.json').read_bytes()).get('dsh_alerts')==2
+        live = live and event_followup.read_listener_record().get('dsh_alerts')==2
     except (OSError,ValueError):
         live = False
     return dict(**prefs,events=live,selected=dsh_selected(db,owner))
@@ -140,26 +139,66 @@ def save_preferences(owner, version, changes):
         return preferences(db,owner)
 
 
+def reply_recipients(owner):
+    """Resolve titles only on explicit user selection, never on a dashboard poll."""
+    chats = routing.session_routes._project_chats()
+    if owner not in chats:
+        return []
+    project = chats[owner][1].lower()
+    ids = [key for key, (_, pid) in chats.items() if key != owner
+           and routing.is_identity(key) and pid.lower() == project]
+    titles = routing.session_routes.chat_titles({"chat_tokens": ids})
+    return [dict(id=key, title=titles.get(key, "")[:120]) for key in ids]
+
+
+def confirm_reply(sender, data):
+    """Confirm exactly one continuation. The App binds this to a one-use ticket."""
+    allowed = {'ownership', 'expected_owner_revision', 'recipient'}
+    if set(data) - allowed != {'dispatch_id','parent_dispatch_id','expected_parent_revision','reply','receipt_policy'}:
+        raise ValueError('Invalid reply settings.')
+    parent = routing.identity(data['parent_dispatch_id'])
+    routing.identity(data['dispatch_id'])
+    policy = data['receipt_policy']
+    if policy not in ('normal','silent') or not data['expected_parent_revision'] or not isinstance(data['reply'], str):
+        raise ValueError('Invalid receipt policy.')
+    with routing.connection() as db:
+        row = db and db.execute("SELECT conversation,executor FROM jobs WHERE id=?", (parent,)).fetchone()
+        if not row or row['executor'] not in ('dsh', 'codex'):
+            raise ValueError('Task unavailable.')
+        owner = row['conversation']
+    if sender != owner and (data.get('ownership') not in ('keep','switch')
+                            or type(data.get('expected_owner_revision')) is not int):
+        raise ValueError('Refresh the session and choose a recipient.')
+    spec = dsh_alerts.options(policy)
+    if 'recipient' in data:
+        target = routing.identity(data['recipient'])
+        if (target == owner or data.get('ownership') != 'switch'
+                or type(data.get('expected_owner_revision')) is not int
+                or (target != sender and not routing.session_routes._shared_project(sender, target))):
+            raise ValueError("Refresh and select a different chat in this project.")
+        spec['recipient'] = target
+    elif data.get('ownership') == 'switch' and sender != owner:
+        raise ValueError('Choose the destination chat.')
+    message = f"本次续派回执 / Reply receipt ({row['executor']})\n{sender}\n{parent}\n{policy}"
+    if 'recipient' in spec:
+        message += f"\n转交会话、本次回执和后续通知 / Transfer session, receipt and future notices to\n{target}"
+    else:
+        message += f"\n继承父单 / Parent chat\n{owner}"
+    confirm(message)
+    return spec
+
+
 def panel_action(owner, revision, action, data):
     import event_followup
     routing.identity(owner)
     if type(revision) is not int or not isinstance(data,dict) or not event_followup.host_state(owner)[0]:
         raise ValueError("Open the original App conversation.")
+    if action=='recipients':
+        return dict(recipients=reply_recipients(owner))
     if action=='override':
-        # Issue a one-use receipt choice for this exact panel continuation. Never grant execution.
-        if set(data)-{'ownership','expected_owner_revision'}!={'dispatch_id','parent_dispatch_id','expected_parent_revision','reply','receipt_policy'}:
-            raise ValueError('Invalid reply settings.')
-        parent=routing.identity(data['parent_dispatch_id'])
-        routing.identity(data['dispatch_id'])
-        policy=data['receipt_policy']
-        if policy not in ('normal','silent') or not data['expected_parent_revision'] or not isinstance(data['reply'],str):
-            raise ValueError('Invalid receipt policy.')
-        with routing.connection() as db:
-            if not db or not event_followup.available(db,owner) or not db.execute(
-                    "SELECT 1 FROM jobs WHERE conversation=? AND id=? AND executor='dsh'",(owner,parent)).fetchone():
-                raise ValueError('DSH task unavailable.')
-        confirm(f"本次 DSH 续派回执 / DSH reply receipt\n{owner}\n{parent}\n{policy}")
-        dsh_alerts.issue(owner,data,dsh_alerts.options(policy))
+        spec = confirm_reply(owner, data)
+        target = spec.pop('recipient', '')
+        dsh_alerts.issue(owner, data, spec, recipient=target)
         return {'confirmed':True}
     if action=='inspect':
         with routing.connection() as db:

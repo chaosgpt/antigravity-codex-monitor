@@ -11,6 +11,7 @@ assert.equal(realpathSync(process.env.DSH_HOME),realpathSync(process.argv[2]));
 const db=new DatabaseSync(join(home,'automation.sqlite'));
 const sid='session-native', dir=process.env.DSH_HOME;
 const session={id:sid,header:{}}, agent={session,inbox:{nextTurn:[]}};
+import {subscribe} from './dsh-hooks.mjs';
 const handlers={}, disposers=[];
 const slot='2026-12-20T00:00:00.000Z';
 const reminder={id:'due',source:{kind:'schedule'},content:[{type:'text',
@@ -35,7 +36,7 @@ const services={
       assert.equal(tool,undefined);tool=definition;return ()=>{tool=undefined}
     }}
 };
-const ctx=agent.ctx={get:k=>services[k],on:(k,f)=>handlers[k]=f,effect:f=>disposers.push(f())};
+const ctx=agent.ctx={get:k=>services[k],on:subscribe(handlers),effect:f=>disposers.push(f())};
 const expected=await identity(dir);
 db.prepare("UPDATE sessions SET cwd=?,ceiling=?,preset='standard' WHERE sid=?").run(JSON.stringify(expected),permission,sid);
 db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?) ON CONFLICT(id) DO UPDATE SET status='ended', modified=excluded.modified").run(sid,slot);

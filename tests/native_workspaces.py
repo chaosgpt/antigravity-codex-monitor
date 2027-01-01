@@ -20,7 +20,7 @@ import routing
 
 
 def task(request):
-    matches = re.findall(r"marker-(?:codex|dsh)-[12345678]", json.dumps(request))
+    matches = re.findall(r"marker-(?:codex|dsh)-[1-9]|review-(?:codex|dsh)", json.dumps(request))
     return matches[-1] if matches else None
 
 
@@ -28,9 +28,11 @@ class Responses(LocalResponses):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         name = task(request["input"])
-        if name and name not in self.server.started:
+        first = name and name not in self.server.started
+        if first:
             self.server.started.add(name)
             self.server.barrier.wait(75)
+        if first and name.startswith("marker-"):
             assert any(t.get("name") == "exec_command" for t in request["tools"])
             # Only use the fixture's fixed marker pattern. Never interpolate arbitrary prompts.
             cmd = f"python -c \"from pathlib import Path; Path('{name}.txt').write_text('{name}')\""
@@ -59,6 +61,8 @@ def stream_dsh(peer, request):
     peer.started.add(name)
     if name[-1] not in "45":
         peer.barrier.wait(75)
+    if name.startswith("review-"):
+        return "complete"
     args = dict(file_path=name+".txt",content=name)
     if any(tool["name"] == "write" for tool in request["tools"]):
         return dict(tool_use=dict(name="write",id=name,input=args))
@@ -200,7 +204,8 @@ def run():
         print("PASS failed registration, retry used latest files, stranded checkout preserved and never dispatched")
 
         routing.save_workspace_mode("room","auto")
-        dsh.barrier = codex.barrier = threading.Barrier(3)
+        # All five must reach the providers before any writer can finish.
+        dsh.barrier = codex.barrier = threading.Barrier(5)
         shared = []
         for n, executor in enumerate(("codex","dsh","dsh"),6):
             name = f"marker-{executor}-{n}"
@@ -210,13 +215,21 @@ def run():
             info = result["workspace"]
             assert Path(info["directory"]) == cwd and set(info["shared_with"]) == set(shared), info
             shared.append(name)
+        # Keep the original chat on Auto after the one-off In-place requests.
+        routing.save_workspace_mode("other", "in-place")
+        for chat, executor in (("room", "codex"), ("other", "dsh")):
+            routing.choose(chat, executor)
+            name = "review-" + executor
+            result = routing.prepare(chat, name, "Review only " + name, str(cwd), mode="read-only",
+                                     dsh_agent="standard" if executor == "dsh" else None)
+            assert result["status"] == "running" and result["executor"] == executor, result
         until = time.monotonic()+100
         while time.monotonic() < until:
             with routing.connection() as db:
-                latest = db.execute("SELECT * FROM jobs WHERE id IN (?,?,?)",shared).fetchall()
+                latest = db.execute("SELECT * FROM jobs WHERE id IN (?,?,?,'review-codex','review-dsh')",shared).fetchall()
                 for row in latest:
                     assert row["status"] in ("running","completed"), str(routing.job_trace(db,row))[-700:]
-                if len(latest) == 3 and all(row["status"] == "completed" for row in latest):
+                if len(latest) == 5 and all(row["status"] == "completed" for row in latest):
                     assert db.execute("SELECT count(*) FROM resource_leases").fetchone()[0] == 0
                     break
             time.sleep(.25)
@@ -224,7 +237,55 @@ def run():
             raise TimeoutError("shared worktree")
         for name in shared:
             assert (cwd/(name+".txt")).read_text().strip() == name
-        print("PASS three concurrent in-place workers, distinct files and lease release")
+        assert "review-codex" in codex.started and "review-dsh" in dsh.started
+        for row in latest:
+            if row["id"].startswith("review-"):
+                actual = Path(json.loads(row["trace"])["workdir"])
+                assert row["mode"] == "read-only" and actual == cwd, (row["id"], row["mode"], actual, cwd)
+        print("PASS three in-place writers and two concurrent read-only reviews across chats, lease release")
+
+        # A different chat with a saved In-place policy may edit the source
+        # as soon as the worktree worker reaches its provider.
+        dsh.barrier = codex.barrier = threading.Barrier(3)
+        stack.callback(dsh.barrier.abort)
+        routing.save_workspace_mode("isolated", "worktree")
+        routing.choose("isolated", "dsh")
+        tree = routing.prepare("isolated", "marker-dsh-9", "Write marker-dsh-9", str(cwd),
+                               mode="write", dsh_agent="standard")
+        checkout = Path(tree["workspace"]["directory"])
+        assert checkout != cwd
+        until = time.monotonic() + 60
+        while "marker-dsh-9" not in dsh.started:
+            if time.monotonic() >= until:
+                raise TimeoutError("worktree worker did not reach the provider")
+            time.sleep(.1)
+        # The provider barrier keeps both writers running while we revoke
+        # consent. Existing reservations must survive a worker-side recheck.
+        routing.choose("isolated", "codex")
+        routing.save_workspace_mode("isolated", "worktree", parallel_writes=True)
+        joined = routing.prepare("isolated", "marker-codex-8", "Write marker-codex-8", str(checkout), mode="write")
+        assert Path(joined["workspace"]["directory"]) == checkout
+        assert joined["workspace"]["shared_with"] == ["marker-dsh-9"]
+        routing.save_workspace_mode("isolated", "worktree", parallel_writes=False)
+        routing.choose("other", "codex")
+        direct = routing.prepare("other", "marker-codex-9", "Write marker-codex-9", str(cwd), mode="write")
+        assert Path(direct["workspace"]["directory"]) == cwd and not direct["workspace"]["waiting_for"]
+        until = time.monotonic() + 100
+        while time.monotonic() < until:
+            with routing.connection() as db:
+                rows = db.execute("SELECT status FROM jobs WHERE id IN ('marker-dsh-9','marker-codex-8','marker-codex-9')").fetchall()
+                assert len(rows) == 3 and all(row["status"] in ("running", "completed") for row in rows)
+                if all(row["status"] == "completed" for row in rows):
+                    assert db.execute("SELECT count(*) FROM resource_leases").fetchone()[0] == 0
+                    break
+            time.sleep(.25)
+        else:
+            raise TimeoutError("cross-chat source write")
+        for folder, other, name in ((checkout, cwd, "marker-dsh-9"), (checkout, cwd, "marker-codex-8"),
+                                    (cwd, checkout, "marker-codex-9")):
+            assert (folder / (name + ".txt")).read_text().strip() == name
+            assert not (other / (name + ".txt")).exists()
+        print("PASS two writers on one opted-in worktree, isolated cross-chat source write and lease release")
 
 
 if __name__ == "__main__":

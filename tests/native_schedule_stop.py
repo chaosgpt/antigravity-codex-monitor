@@ -9,6 +9,8 @@ import os
 import secrets
 import shutil
 import sqlite3
+import subprocess
+from pathlib import Path
 import sys
 import threading
 import time
@@ -66,6 +68,31 @@ def until(label, check, timeout=20):
     raise TimeoutError(label)
 
 
+def listener(root, *, crash):
+    # Exercise the real listener, claim and journal. Only the host is a fixture.
+    journal = root/"events"
+    journal.mkdir(exist_ok=True)
+    shim = root/"host.py"
+    shim.write_text("""import json,os,sys,uuid
+from pathlib import Path
+_,owner,prompt=sys.argv[1:]
+file=Path(__file__).parent/'events'/uuid.uuid4().hex
+file.write_text(json.dumps(dict(payload=dict(sendMessage=dict(recipientId=owner,content=prompt)))))
+os.replace(file,file.with_suffix('.json'))
+print(json.dumps(dict(response=dict(sendMessage=dict(recipientId=owner,content=prompt)))))
+""",encoding="utf8")
+    code = """import os,sys
+from pathlib import Path
+import event_followup as events
+events._listener_generation=lambda build:None
+if sys.argv[1]=='crash':
+    events.acknowledge=lambda eid:os._exit(33)
+events.serve([sys.executable,sys.argv[2]], Path(sys.argv[3]))
+"""
+    return subprocess.Popen([sys.executable,"-c",code,"crash" if crash else "normal",str(shim),str(journal)],
+                            env=dict(os.environ,PYTHONPATH=str(Path(event_followup.__file__).parent)))
+
+
 def scenario(ready, queues, requests, cwd):
     role = sys.argv[2]
     preset = sys.argv[3] if len(sys.argv) > 3 else 'standard'
@@ -89,8 +116,11 @@ def scenario(ready, queues, requests, cwd):
             routing.choose(OWNER, 'dsh')
             when = int(time.time()) + 20
             start = time.strftime('DTSTART:%Y%m%dT%H%M%SZ', time.gmtime(when))
-            plan = dict(title='Two real occurrences', prompt='Check the local fixture', target='this_session',
-                        rrule=start+'\nRRULE:FREQ=MINUTELY;INTERVAL=1;COUNT=2')
+            interrupted = bool(os.environ.get("MONITOR_TEST_INTERRUPTED"))
+            interval = 5 if interrupted else 1
+            count = 3 if os.environ.get("MONITOR_TEST_THIRD") else 2
+            plan = dict(title='Real occurrences', prompt='Check the local fixture', target='this_session',
+                        rrule=start+f'\nRRULE:FREQ=MINUTELY;INTERVAL={interval};COUNT={count}')
             queues[role].extend([call('schedule_create', plan, preset), ORIGINAL, first, second])
             submitted = routing.prepare(OWNER, DISPATCH, 'Schedule two checks', str(cwd),
                                         mode='read-only', dsh_agent=preset)
@@ -141,6 +171,85 @@ def scenario(ready, queues, requests, cwd):
 
             old = wait_active(0, first)
             first_key = dsh_context.live(OWNER, sid)['scheduleControl']['key']
+            control = os.environ.get("MONITOR_TEST_CONTROL")
+            if os.environ.get("MONITOR_TEST_COMBINED") == "1":
+                control = "pause_and_stop"
+            if control:
+                import server
+                # Check the same wire fields on MCP SDK 1.x and 2.x.
+                def schedule_snapshot():
+                    reply = server.get_dispatch_status(DISPATCH, OWNER, include_schedule_control=True)
+                    return reply.model_dump(by_alias=True)["structuredContent"]["schedule_control"]
+
+                def cancel(**params):
+                    return server.cancel_monitor_dispatch(**params).model_dump(by_alias=True)
+
+                if interrupted:
+                    assert control=="pause_and_stop"
+                    sender = listener(cwd.parent,crash=True)
+                    try:
+                        assert sender.wait(timeout=18)==33
+                    finally:
+                        if sender.poll() is None:
+                            sender.kill()
+                            sender.wait(timeout=5)
+                    assert len(list((cwd.parent/"events").glob("*.json")))==1
+                snapshot = schedule_snapshot()
+                assert snapshot["run"]["plans"]==[task["id"]], snapshot
+                arguments=dict(dispatch_id=DISPATCH, conversation_id=OWNER, scope=control,
+                    expected_control_revision=snapshot["control_revision"],operation_id="stop-first",plan_ids=[] if control=="schedule_turn" else [task["id"]])
+                result = cancel(**arguments)["structuredContent"]
+                assert result["state"]=="applied" and result["turn"]==("unchanged" if control=="pause_schedules" else "stopped"),result
+                assert cancel(**arguments)["structuredContent"] == result
+                assert cancel(**dict(arguments,operation_id="stale"))["isError"]
+                first.release.set()
+                if control=="pause_schedules":
+                    until('natural completion',lambda: scheduled()[0].get("status")=="completed")
+                else:
+                    until('native cancellation', lambda: scheduled()[0].get("status") in ("cancelled","aborted"))
+                if control=="schedule_turn":
+                    wait_active(1,second)
+                    second.release.set()
+                    until('next occurrence',lambda: scheduled()[-1].get("reply")==SECOND)
+                    assert original()["status"]=="completed" and path.read_bytes()==archived
+                    print("PASS",role,preset,"MCP stopped one turn, next occurrence completed")
+                    return
+                with auto.ledger() as db:
+                    assert db.execute("SELECT status FROM plans").fetchone()[0]=="paused"
+                assert original()["status"]=="completed" and path.read_bytes()==archived
+                if interrupted:
+                    sender = listener(cwd.parent,crash=False)
+                    try:
+                        def confirmed():
+                            with routing.connection() as db:
+                                return db.execute("SELECT count(*) FROM event_confirmations").fetchone()[0]==1
+                        until("journal reconciliation",confirmed)
+                        queues[role].clear()
+                        queues[role].append("resumed")
+                        did=secrets.token_hex(16)
+                        req=dict(action="run",session=sid,monitorResume=True,agent=preset,owner=OWNER,
+                                 request=secrets.token_hex(16),dispatch=did,attempt=secrets.token_hex(16),
+                                 cwd=str(cwd),sandbox="read-only",permission="read-only",effort="low",
+                                 prompt="Continue during five minute interval",noSubagents=True)
+                        selected=auto.prepare(dict(conversation=OWNER,id=did),req,host if role=="desktop" else None)
+                        assert selected["instance"]==host["instance"]
+                        replies=list(dsh_native.desktop_rows(dict(req,host=selected),timeout=25))
+                        assert replies[-1].get("ok") and sum(r["type"]=="accepted" for r in replies)==1,replies[-3:]
+                        assert len(list((cwd.parent/"events").glob("*.json")))==1 and confirmed()
+                        assert path.read_bytes()==archived and len(requests[role])==4
+                        print("PASS",role,preset,"listener died after send, paused and stopped while offline, one receipt, one resume")
+                    finally:
+                        sender.kill()
+                        sender.wait(timeout=8)
+                    return
+                assert not second.started.wait(max(0,when+60*(count-1)+8-time.time())), "A paused plan ran again"
+                latest = schedule_snapshot()
+                idle = cancel(**dict(arguments,operation_id="idle",scope="pause_and_stop",
+                    expected_control_revision=latest["control_revision"]))["structuredContent"]
+                assert idle["state"]=="applied" and idle["turn"]=="idle",idle
+                assert len(scheduled())==1 and path.read_bytes()==archived
+                print("PASS",role,preset,"MCP",control,"skipped",count-1,"occurrences, idle readback, receipt unchanged")
+                return
             stopped = dashboard.stop_dispatch(DISPATCH, old, OWNER)
             assert stopped['requested'], stopped
             # Require a native turn/end with an explicit cancellation reason

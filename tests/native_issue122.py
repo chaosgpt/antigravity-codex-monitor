@@ -54,6 +54,46 @@ def client(cli, order):
         # re-enter the provider, even though the SDK connection is healthy.
         replay = list(dsh_native.desktop_rows(dict(request, host=host), timeout=60))
         assert not replay[-1].get('ok')
+    with auto.ledger() as db:
+        sid, = db.execute('SELECT sid FROM dispatch_requests WHERE request=?',(request['request'],)).fetchone()
+    (folder/f'resume-{order}').touch()
+    wait(lambda: len(list(folder.glob('resume-*')))==10)
+    did = uuid.uuid4().hex
+    req = dict(action='run',request=uuid.uuid4().hex,session=sid,monitorResume=True,
+               owner='chat-'+order,dispatch=did,attempt=uuid.uuid4().hex,
+               agent='standard',effort='low',cwd=str(folder.parent),sandbox='read-only',
+               permission='read-only',noSubagents=True,prompt='Resume local fixture '+order)
+    warm=auto.prepare(dict(conversation=req['owner'],id=did),req,None)
+    assert warm['instance']==host['instance']
+    assert req['ticketExpires']-routing.now_ms()>120000
+    stream=dsh_native.desktop_rows(dict(req,host=warm),timeout=60)
+    resumed=[]
+    if order=='0':
+        for row in stream:
+            resumed.append(row)
+            if row['type']=='accepted':
+                break
+        wait(lambda:(folder/'held').exists())
+        try:
+            contender=dict(req,dispatch=uuid.uuid4().hex,attempt=uuid.uuid4().hex,request=uuid.uuid4().hex,
+                           prompt='Competing writer')
+            second=auto.prepare(dict(conversation=req['owner'],id=contender['dispatch']),contender,None)
+            assert second['instance']==warm['instance']
+            rejected=list(dsh_native.desktop_rows(dict(contender,host=second),timeout=10))
+            assert not rejected[-1]['ok'] and not any(r['type']=='accepted' for r in rejected)
+            assert any('Session busy' in r.get('message','') for r in rejected),rejected[-3:]
+        finally:
+            (folder/'release').touch()
+    resumed.extend(stream)
+    assert resumed[-1].get('ok') and sum(r.get('type')=='accepted' for r in resumed)==1,resumed[-4:]
+    (folder/f'complete-{order}').touch()
+    wait(lambda:len(list(folder.glob('complete-*')))==10)
+    fresh=dict(request,request=uuid.uuid4().hex,dispatch=uuid.uuid4().hex,attempt=uuid.uuid4().hex,
+               owner='chat-'+order,prompt='Fresh after resume '+order)
+    active=auto.prepare(dict(conversation=fresh['owner'],id=fresh['dispatch']),fresh,None)
+    assert active['instance']==host['instance']
+    replies=list(dsh_native.desktop_rows(dict(fresh,host=active),timeout=60))
+    assert replies[-1]['ok'] and sum(r['type']=='accepted' for r in replies)==1
     print(host['instance'])
 
 
@@ -65,7 +105,12 @@ def main(cli):
             'PATH','PATHEXT','COMSPEC','SYSTEMROOT','WINDIR','TEMP','TMP','TEMPDIR','LANG','SYSTEMDRIVE'}}
         server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), MockDshMessagesHandler))
         server.requests = []
-        server.on_stream = None
+        def hold_one(_, request):
+            if 'Resume local fixture 0' in json.dumps(request['messages']):
+                (folder/'held').touch()
+                wait(lambda:(folder/'release').exists(),20)
+            return 'OK'
+        server.on_stream = hold_one
         threading.Thread(target=server.serve_forever,daemon=True).start()
         stack.callback(server.shutdown)
         env.update(HOME=str(root), USERPROFILE=str(root), DSH_HOME=str(root/'data'), CODEX_HOME=str(root/'codex'),
@@ -99,16 +144,19 @@ def main(cli):
                 raise RuntimeError('\n'.join(dict.fromkeys(errors)))
             assert len(list(folder.glob('launch-*'))) == 1
             calls = [json.dumps(r['messages']) for r in server.requests]
+            assert all('Competing writer' not in call for call in calls)
             for i in range(10):
-                assert sum(f"Check local fixture {i}" in call for call in calls) == 1, i
+                assert sum(f"Fresh after resume {i}" in call for call in calls)==1,i
+                assert sum(f"Resume local fixture {i}" in call for call in calls)==1, i
+                assert sum(f"Check local fixture {i}" in call and 'Resume local fixture' not in call for call in calls)==1,i
             with auto.ledger() as db:
-                assert db.execute("SELECT count(*) FROM dispatch_requests").fetchone()[0] == 10
-                assert db.execute("SELECT count(*) FROM dispatch_requests WHERE state='accepted'").fetchone()[0] == 10
-                assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 10
+                assert db.execute("SELECT count(*) FROM dispatch_requests").fetchone()[0] == 30
+                assert db.execute("SELECT count(*) FROM dispatch_requests WHERE state='accepted'").fetchone()[0] == 30
+                assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 20
                 instance, = db.execute("SELECT instance FROM scheduler_hosts WHERE host='sdk'").fetchone()
             assert {out.decode().strip() for out,_ in results} == {instance}
             assert auto.resident()['instance'] == instance
-            print(f'PASS 10 processes, 1 SDK, 10 distinct requests and sessions, replay rejected, warm reuse ({time.monotonic()-started:.2f}s)')
+            print(f'PASS 10 processes, 1 SDK, 10 cold, 10 resumed, 10 fresh requests, 20 sessions, replay and competing writer rejected ({time.monotonic()-started:.2f}s)')
         finally:
             for w in workers:
                 if w.poll() is None:

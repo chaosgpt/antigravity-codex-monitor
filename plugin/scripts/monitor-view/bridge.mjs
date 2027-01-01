@@ -1,3 +1,4 @@
+import { requestRegistry } from '../dsh-stop.mjs';
 import { convertSchedule } from '../dsh-upgrade.mjs';
 import { scheduleCapable } from '../dsh-alerts.mjs';
 import { installAutomation } from '../dsh-automation.mjs';
@@ -18,6 +19,7 @@ export async function startBridge(ctx, role='desktop', run=runNative) {
   await mkdir(home, { recursive: true, mode: 0o700 });
   const automation=installAutomation(ctx,role);
   const instance=automation.instance;
+  const registry=requestRegistry(instance,automation.outcomes);
   const file = join(home,role==='desktop'?'bridge.json':'sdk-bridge.json'),
     key = randomBytes(32);
   const clients = new Set(),
@@ -68,9 +70,12 @@ export async function startBridge(ctx, role='desktop', run=runNative) {
       }
       socket.setTimeout(0);
       const action =
+        ['stopDispatch','dispatchStopStatus'].includes(req.action) ?
+          Promise.resolve().then(()=>send({type:'result',data:registry.control(req)})) :
         req.action === 'convertSchedule' ? convertSchedule(ctx,role,automation,req).then(data=>send({type:'result',data})) :
         req.action === 'sessionWriter' ? Promise.resolve().then(()=>send({type:'result',data:{
           attached:!!ctx.get('agents').get(req.sid),instance}})) :
+        req.action === 'scheduleControl' ? automation.scheduleControl(req).then(data=>send({type:'result',data})) :
         req.action === 'stopScheduleTurn' ? Promise.resolve().then(()=>send({type:'result',data:automation.stopScheduleTurn(req)})) :
         req.action === 'schedulePeer' ? automation.peer(req).then(data=>send({type:'result',data})) :
         req.action === 'automationReview' ? automation.review(req).then(data=>send({type:'result',data})) :
@@ -80,9 +85,9 @@ export async function startBridge(ctx, role='desktop', run=runNative) {
               llm: ctx.get('llm'),
               agentDefaultModel: ctx.get('agentDefaultModel'),
             }).then((rows) => send({ type: 'models', rows }))
-          : ['sessions', 'read', 'inspect', 'workspace'].includes(req.action)
+          : ['sessions', 'read', 'inspect', 'workspace', 'sessionEvents'].includes(req.action)
             ? control(ctx, req, controller.signal).then((data) => send({ type: 'result', data }))
-            : run(ctx, req, send, controller.signal);
+            : registry.execute(ctx, req, send, controller, run);
       action
         .then(
           () => send({ type: 'closed', ok: true }),
@@ -99,7 +104,11 @@ export async function startBridge(ctx, role='desktop', run=runNative) {
   const provider = ctx.get('sessionPersistence');
   const nativeMove = canMoveHistory(provider, ctx.get('workspaceRegistry'));
   const info = { ...caps, sessionSync:2, sessionOwnership:1, goalReports:1, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  info.sessionEvents = 1;
   info.scheduleStop = 1;
+  info.scheduleControl = 1;
+  info.dispatchStop = 1;
+  info.resumeWait = 120;
   // The process registered by the SDK may be a child of a CLI shim. The
   // startup id only correlates launches; callers must still authenticate.
   if (role === 'sdk') {

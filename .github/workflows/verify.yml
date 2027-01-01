@@ -50,7 +50,7 @@ jobs:
         working-directory: ui-src
       - run: git diff --exit-code -- plugin/ui/app.html
       - name: Require the browser tests on macOS
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813')
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813' || github.ref == 'refs/heads/codex/monitor-2814' || github.ref == 'refs/heads/codex/monitor-2815')
         run: |
           if ! PYTHONPATH=tests python -c 'from test_multitask_ui import chromium; assert chromium()'; then
             export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
@@ -68,13 +68,18 @@ jobs:
       - name: Install and verify the packaged MCP server
         shell: bash
         run: |
-          target="$(python -c 'import tempfile; print(tempfile.mkdtemp())')/monitor"
+          staging="$(python -c 'import tempfile; print(tempfile.mkdtemp())')"
+          target="$staging/monitor"
+          python scripts/package_release.py HEAD "$staging/packages"
+          asset="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"][0]["name"])' "$staging/packages/monitor-update.json")"
+          python -m zipfile -e "$staging/packages/$asset" "$staging/unpacked"
+          cd "$staging/unpacked/${asset%.zip}"
           python install.py install --target-dir "$target"
           python install.py verify --panel-only --target-dir "$target"
           python install.py uninstall --target-dir "$target"
 
   native:
-    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813')
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114' || github.ref == 'refs/heads/codex/monitor-2813' || github.ref == 'refs/heads/codex/monitor-2814' || github.ref == 'refs/heads/codex/monitor-2815')
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +117,7 @@ jobs:
         run: |
           export PATH="$GITHUB_WORKSPACE/.github/native-ci/node_modules/.bin:$PATH"
           python -u tests/native_children.py
+          python -u tests/native_children.py desktop-write desktop-stop resident-write resident-stop
           python -u tests/native_goal_reports.py
       - name: Verify private approvals and explicit denial
         if: success() || failure()
@@ -159,13 +165,14 @@ jobs:
             test_v284.NativeGoals test_v285.DshNative
 
   candidate:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2813'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2815'
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.macos_runner == 'macos-26-intel' && '["macos-26-intel"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The two queued schedule checks each observe two real minute boundaries.
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -190,10 +197,30 @@ jobs:
           python -m pip install --require-hashes -r .github/requirements-ci.txt
           npm ci --prefix .github/native-ci --ignore-scripts --no-audit --no-fund
           node -p "require('node:path').resolve('.github/native-ci/node_modules/.bin')" >> "$GITHUB_PATH"
-      - name: Verify 2.8.12 upgrade, rollback and reinstall from the candidate ZIP
+      - name: Verify tool loading, upgrade, rollback and reinstall from the candidate ZIP
         run: |
           python scripts/package_release.py HEAD "$RUNNER_TEMP/packages"
-          python -u tests/upgrade_2813.py "$RUNNER_TEMP/packages/antigravity-codex-monitor-v2.8.13.zip"
+          python -u tests/upgrade_2815.py "$RUNNER_TEMP/packages/antigravity-codex-monitor-v2.8.15.zip"
+      - name: Verify dispatch stop, writes, retries and real resume deadlines
+        if: success() || failure()
+        run: |
+          node tests/native_resume_wait.mjs
+          python -u tests/native_children.py desktop-write desktop-stop resident-write resident-stop
+          python -u tests/native_children.py desktop-disconnect resident-disconnect desktop-nested resident-nested
+      - name: Check bridge tool cancellation
+        if: success() || failure()
+        run: |
+          cli=.github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+          for role in sdk desktop; do
+            python -u tests/native_124_dispatch.py "$cli" "$role" tools
+          done
+      - name: Check queued schedule controls
+        if: success() || failure()
+        run: |
+          cli=.github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+          for role in sdk desktop; do
+            python -u tests/native_124_schedules.py "$cli" queue "$role" standard
+          done
       - name: Check concurrent SDK startup and replay protection
         if: success() || failure()
         run: python -u tests/native_issue122.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
@@ -213,4 +240,6 @@ jobs:
           for role in sdk desktop; do
             python -u tests/native_peer_schedule.py "$cli" "$role" standard
             python -u tests/native_schedule_stop.py "$cli" "$role" standard
+            MONITOR_TEST_COMBINED=1 MONITOR_TEST_THIRD=1 python -u tests/native_schedule_stop.py "$cli" "$role" standard
+            MONITOR_TEST_BUSY_SECONDS=10 python -u tests/native_2811.py "$cli" withdraw "$role" standard
           done

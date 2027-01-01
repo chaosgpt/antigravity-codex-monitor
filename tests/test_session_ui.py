@@ -79,14 +79,19 @@ async function run(){
     frame.style.width=width+'px';state.language=lang;push();
     await until(()=>q('[data-checkpoints]')&&q('#single-owner').textContent.includes('改名')&&doc().documentElement.lang===lang,'renamed DSH owner');
     q('[data-checkpoints]').click();
-    await until(()=>q('.goal-history div p'),'first checkpoint');
-    const view=q('.goal-history'),more=view.lastElementChild;
+    await until(()=>q('.goal-history .pv-record'),'first checkpoint');
+    const view=q('.goal-history'),more=view.querySelector(".pv-more");
     check(!view.querySelector('img')&&view.textContent.includes('<img src=invalid>'),'plain text');
     check(view.getBoundingClientRect().right<=width+1,'history width');
     more.click();await until(()=>more.hidden&&view.textContent.includes('OLD.txt'),'older checkpoint');
-    const [current,older]=view.querySelectorAll('div p');
-    check(current.textContent.split('\n')[0].endsWith(lang==='en'?'Running · 1 file':'执行中 · 1 个文件'),'checkpoint status and singular count');
-    check(older.textContent.split('\n')[0].endsWith(lang==='en'?'Paused · 2 files':'已暂停 · 2 个文件'),'older status and plural count');
+    const [current,older]=view.querySelectorAll('.pv-record');
+    check(current.querySelector('.pv-phase').textContent===(lang==='en'?'Running':'执行中')&&
+      current.querySelector('summary').textContent===(lang==='en'?'1 file':'1 个文件'),'checkpoint status and singular count');
+    check(older.querySelector('.pv-phase').textContent===(lang==='en'?'Paused':'已暂停')&&
+      older.querySelector('summary').textContent===(lang==='en'?'2 files':'2 个文件'),'older status and plural count');
+    check(current.querySelector('details').open&&!older.querySelector('details').open,'latest expanded');
+    older.querySelector('summary').click();
+    check(older.querySelector('details').open&&older.querySelectorAll('li').length===2,'expand files');
     view.querySelector('button').click();await until(()=>!q('.goal-history'),'close');
   }
 }
@@ -119,6 +124,9 @@ async function run(){
   const hit=async s=>{
     await until(()=>q(s)&&!q(s).disabled&&q(s).getClientRects().length,'missing '+s);
     const el=q(s);el.scrollIntoView({block:'nearest',behavior:'instant'});
+    if(el.matches('summary,button:not(:disabled)')){
+      el.focus({preventScroll:true});check(doc().activeElement===el,'focus lost '+s);
+    }
     const r=el.getBoundingClientRect();
     check(r.left>=0&&r.right<=frame.clientWidth+.5&&el.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2)),
        'blocked '+s+' at '+frame.clientWidth+' '+r.left+'/'+r.right);
@@ -132,7 +140,7 @@ async function run(){
     frame.style.width=width+'px';frame.style.height='540px';
     policy={choices:['inherit','inherit','inherit'],source:'',allowed:false,stamp:'0.0.0'};
     plan={kind:'new_once',host:'sdk',history:[{host:'sdk',native:'schedule-1',state:'current',modified:'2026-12-23T01:00:00Z'}],id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
-    automation={policy,messaging:{project:'project-1',enabled:false,revision:1,receive:true,inbox:0,peers:['peer'],titles:{peer:'<img src=invalid>'}},sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan,{...plan,id:'local',kind:'this_session',history:[],report_revision:0}],pending:['attempt']}],
+    automation={policy,messaging:{project:'project-1',enabled:false,revision:1,receive:true,inbox:0,peers:['peer'],titles:{peer:'<img src=invalid>'}},sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan,{...plan,id:'local',kind:'this_session',history:[],report_revision:0,turn_key:'active-round',execution:'running'}],pending:['attempt']}],
       migrations:[{id:'legacy',state:'draft',host:'sdk',revision:1,minutes:5,expires:Date.now()+360000,
         targets:['owned'],logs:['very-long-log-path'.repeat(15)],review:'<img src=invalid>'}],
       notices:[{id:'n',state:'queued',body:'<img src=invalid>',created:Date.now(),repeats:0,sid:'session-a'}]};
@@ -162,6 +170,8 @@ async function run(){
       check(writes.at(-1).choice===value&&writes.at(-1).sid==='session-a','session');
     }
     check(!q('#iw-content img'),'unsafe title');
+    await write('schedule-pause-stop','pause_and_stop');
+    check(writes.at(-1).id==='local'&&writes.at(-1).turn_key==='active-round','bound pause and stop');
     await write('schedule-report','report');check(writes.at(-1).id==='local'&&writes.at(-1).enabled,'schedule grant');
     await hit('details[data-key=schedule-1-hosts] summary');
     await hit('details[data-key=schedule-1] summary');

@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import dispatch_workspace as workspace
 import dispatch_worker
 import routing
+# The Windows MCP SDK evaluates Popen[bytes] at import time. Load it before
+# the worker fixture replaces subprocess.Popen with a launch function.
+import server
 
 
 class DefaultsAndInPlaceTests(unittest.TestCase):
@@ -56,6 +59,17 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         dispatch_worker.save(self.job(did), {"workdir": str(plan.directory),
             "workspace_kind": "worktree" if plan.target else "in-place",
             "session_id": "native-" + did}, "completed")
+
+    def test_ask_preference_cannot_waive_workspace_confirmation_for_another_executor(self):
+        routing.save_global_defaults(default_executor="ask", workspace_mode="worktree")
+        with self.assertRaises(routing.FirstChoiceRequired):
+            routing.choose("both", "dsh")
+        pending = routing.prepare("both", "staged", "edit", str(self.repo), mode="write",
+                                  workspace_mode="in-place", dsh_permission="read-only")
+        self.assertEqual(pending["status"], "pending")
+        self.assertTrue(pending["workspace_confirmation"])
+        self.spawn.assert_not_called()
+        routing.cancel_pending("both", "staged")
 
     def test_new_dsh_write_can_override_git_mode_without_changing_defaults(self):
         routing.save_global_defaults(default_executor="dsh", workspace_mode="worktree")
@@ -172,7 +186,6 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         self.assertEqual(self.plan("wait").directory, checkout)
 
     def test_panel_policy_is_independent_of_executor_and_respects_custom_files(self):
-        import server
         plugin = self.root / 'installed'
         (plugin / 'rules').mkdir(parents=True)
         (plugin / 'rules/AGENTS.md').write_text('default')
@@ -240,6 +253,33 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         self.finish("one")
         routing.prepare("chat", "two", "second", str(self.repo), "read-only")
         self.assertEqual(self.spawn.call_args.kwargs["env"][routing.TRANSPORT_ENV], "app-server")
+
+    def test_auto_read_is_opt_in_per_app_server_launch(self):
+        def enabled():
+            return routing.context_state("chat")["global_defaults"]["codex_auto_read"]
+
+        os.environ[routing.AUTO_READ_ENV] = "1"  # The host cannot opt the user in.
+        self.assertIs(enabled(), False)
+        routing.save_global_defaults(default_executor="codex", codex_transport="app-server")
+        routing.prepare("chat", "off", "first", str(self.repo), "read-only")
+        self.assertNotIn(routing.AUTO_READ_ENV, self.spawn.call_args.kwargs["env"])
+        self.finish("off")
+        with patch.object(server.model_catalog, "configured_fast", return_value=False):
+            saved = server.save_global_defaults(codex_auto_read=True).model_dump(by_alias=True)
+        self.assertIs(saved["structuredContent"]["global_defaults"]["codex_auto_read"], True)
+        with self.assertRaises(ValueError):
+            routing.save_global_defaults(codex_auto_read="false", codex_transport="exec")
+        routing.save_global_defaults(codex_speed="standard")
+        routing.prepare("chat", "on", "second", str(self.repo), "read-only")
+        first = self.spawn.call_args.kwargs["env"]
+        self.finish("on")
+        routing.save_global_defaults(codex_transport="exec")
+        self.assertIs(enabled(), True)
+        routing.prepare("chat", "exec", "third", str(self.repo), "read-only")
+        self.assertNotIn(routing.AUTO_READ_ENV, self.spawn.call_args.kwargs["env"])
+        routing.save_global_defaults(codex_auto_read=False)
+        self.assertIs(enabled(), False)
+        self.assertEqual(first[routing.AUTO_READ_ENV], "1")
 
     def test_default_snapshot_is_stable_and_combined_save_is_atomic(self):
         routing.save_global_defaults(default_executor="codex", codex_speed="fast")

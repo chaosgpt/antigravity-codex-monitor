@@ -370,7 +370,7 @@ async function run(){
     Object.assign(t,{dsh_external_running:true,continue_revision:'scheduled',
       dsh_external:[{source:'schedule',seq:13,status:'running',time:Date.now(),reply:'Checking'}]});
     push();
-    await until(()=>q('.reply-actions small')?.textContent.includes(language==='en'?'30 seconds':'30 秒'),'wait hint');
+    await until(()=>q('.reply-actions small')?.textContent.includes(language==='en'?'120 seconds':'120 秒'),'wait hint');
     check(input().value==='Continue'&&!button().disabled&&!q('[data-goal-action=resume]'),'draft and ordinary reply only');
     type('/goal resume');check(button().disabled,'busy goal');
     type('Continue');const submit=button(),n=sent.length;

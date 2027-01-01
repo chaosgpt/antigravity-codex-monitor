@@ -157,7 +157,7 @@ export function bindPicker(
     const outside = (e: Event) => {
       if (!trigger.contains(e.target as Node) && !menu.contains(e.target as Node)) close();
     };
-    const viewport = trigger.closest('.tools-scroll,.task-options,#iw-content,#approval-content,.native-fields,.chat-feed,dialog');
+    const viewport = trigger.closest('.tools-scroll,.task-options,#iw-content,#approval-content,.native-fields,.branch-pane,.chat-feed,dialog');
     const align = () => {
       const anchor = trigger.getBoundingClientRect();
       const bounds = viewport?.getBoundingClientRect();
@@ -195,6 +195,12 @@ let nextFieldId = 0;
 export function syncSelects(container: HTMLElement) {
   for (const field of container.querySelectorAll<HTMLSelectElement>('select:not([multiple])')) {
     let sync = fieldPickers.get(field);
+    if (!sync && field.hasAttribute('data-segmented')) {
+      sync = bindSegments(field, () => field.getAttribute('aria-label') || '',
+        () => Array.from(field.options, o => ({value:o.value,label:o.label})));
+      field.addEventListener('change',sync);
+      fieldPickers.set(field,sync);
+    }
     if (!sync) {
       const trigger = document.createElement('button');
       trigger.type = 'button';
@@ -237,4 +243,56 @@ export function syncSelects(container: HTMLElement) {
     }
     sync();
   }
+}
+
+// The original value control owns form state and emits the same change event as a picker.
+export function bindSegments(
+  field: HTMLSelectElement | HTMLButtonElement,
+  label: () => string,
+  options: () => PickerOption[],
+) {
+  const group = document.createElement('div');
+  group.className = 'pv-segments';
+  group.id = field.id + '-segments';
+  group.setAttribute('role', 'radiogroup');
+  field.hidden = true;
+  field.after(group);
+  const buttons = options().map(option => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.value = option.value;
+    button.setAttribute('role', 'radio');
+    button.textContent = option.label;
+    if (option.badge) button.title = option.badge;
+    button.onclick = () => {
+      if (field.disabled || button.disabled || field.value === option.value) return;
+      field.value = option.value;
+      sync();
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    button.onkeydown = e => {
+      const items = buttons.filter(b=>!b.disabled), n=items.length, i=items.indexOf(button);
+      if (i < 0) return;
+      const next = {ArrowUp:i-1,ArrowDown:i+1,ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:n-1}[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      const target = items[(next+n)%n];
+      target.click();
+      target.focus();
+    };
+    group.append(button);
+    return button;
+  });
+  function sync() {
+    group.setAttribute('aria-label',label());
+    for (const b of buttons) {
+      const active = b.dataset.value === field.value;
+      b.setAttribute('aria-checked',String(active));
+      b.disabled = field.disabled;
+      b.tabIndex = active ? 0 : -1;
+    }
+  }
+  sync();
+  return sync;
 }

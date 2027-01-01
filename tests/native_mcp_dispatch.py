@@ -47,14 +47,15 @@ def scenario(cwd, provider):
         return "2"
 
     provider.on_stream = answer
-    modes = ("direct", "same-id", "missing-id", "legacy-string", "native-text", "native-object")
+    modes = ("direct", "same-id", "missing-id", "legacy-string", "native-text", "native-object",
+             "lazy-object", "lost-receipt")
     native = set()
     try:
         with client(PLUGIN, env) as call:
             def invoke(name, values):
                 scoped = dict(values, conversation_id=owner)
                 args = scoped
-                if mode in ("same-id", "missing-id", "native-text", "native-object"):
+                if mode in ("same-id", "missing-id", "native-text", "native-object", "lazy-object", "lost-receipt"):
                     wrapper = dict(Arguments=json.dumps(scoped if mode == "same-id" else values))
                     if mode.startswith("native"):
                         target = "mcp_" + service + "_" + name
@@ -63,6 +64,8 @@ def scenario(cwd, provider):
                     else:
                         target = "call_mcp_tool"
                         wrapper.update(ServerName=service, ToolName=name)
+                        if mode in ("lazy-object", "lost-receipt"):
+                            wrapper["Arguments"] = dict(values)
                     event = dict(conversationId=owner, hookEventName="PreToolUse",
                                  toolCall=dict(name=target, args=wrapper))
                     result = subprocess.run([sys.executable, "-B", "scripts/conversation.py", service],
@@ -80,15 +83,22 @@ def scenario(cwd, provider):
                 if "result" not in reply or reply["result"].get("isError"):
                     detail = reply.get("error") or reply.get("result", {}).get("content")
                     raise AssertionError((mode, name, str(detail)[:240]))
+                if mode == "lost-receipt" and name == "open_codex_monitor":
+                    # Discard a completed call's answer at the client boundary. A lookup
+                    # by original ID is safe even when a submit receipt never arrived.
+                    return None
                 return reply["result"]["structuredContent"]
 
+            denied = call(dict(name="set_monitor_executor", arguments=dict(executor="invalid", conversation_id=owner)))
+            assert denied["result"]["isError"] and not prompts
             for mode in modes:
                 did = "test-" + mode
                 invoke("set_monitor_executor", {"executor": "dsh"})
                 data = invoke("open_codex_monitor", dict(dispatch_id=did, cwd=str(cwd),
                     prompt="Reply with the result of 1 + 1.", mode="read-only", dsh_agent="standard",
                     followup_mode="timer"))
-                assert data["dispatch_receipt"]["dispatch_id"] == did
+                if mode != "lost-receipt":
+                    assert data["dispatch_receipt"]["dispatch_id"] == did
                 deadline = time.monotonic() + 40
                 while True:
                     status = invoke("get_dispatch_status", {"dispatch_id": did})
@@ -98,7 +108,7 @@ def scenario(cwd, provider):
                         raise TimeoutError(mode)
                     time.sleep(.25)
                 assert status["status"] == "completed" and status["final_message"] == "2", (mode, status["status"])
-                assert status["conversation_id"] == owner and status["executor"] == "dsh"
+                assert status["dispatch_id"] == did and status["conversation_id"] == owner and status["executor"] == "dsh"
                 native.add(status["native_session_id"])
                 print("PASS", mode, "set_monitor_executor -> open_codex_monitor -> get_dispatch_status: completed, 2",
                       flush=True)

@@ -13,7 +13,8 @@ class WorkspacePanel(unittest.TestCase):
   if(name==='save_workspace_mode'){
     writes.push(args);
     if(fail)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Busy checkout'}}});
-    state.workspace_location.enabled=args.external;
+    if ('parallel_writes' in args) state.workspace_location.parallel_writes=args.parallel_writes;
+    else state.workspace_location.enabled=args.external;
     if(args.migrate_dispatch_id)state.workspace_location.candidates=[];
     return reply(data.id,state);
   }
@@ -48,7 +49,7 @@ async function run(){
   };
   for(const language of ['zh-CN','en']) for(const width of [320,360,480,481,780,781,1000,1001,1080]){
     frame.style.width=width+'px';frame.style.height='540px';
-    Object.assign(state,{language,workspace_mode:'worktree',workspace_location:{enabled:false,
+    Object.assign(state,{language,workspace_mode:'worktree',workspace_location:{enabled:false,parallel_writes:false,
        root:'/home/user/.monitor-workspaces/'+'a'.repeat(90),candidates:[{
            dispatch_id:'old',directory:'/scratch/<safe>/old',target:'/new',retry:true}]}});
     push();await wait(100);
@@ -67,6 +68,16 @@ async function run(){
       q(notices).textContent.includes(language==='en'?'Check delivery':'待核对') &&
       !q(notices+' safe') && q(notices).scrollWidth<=q(notices).clientWidth+1,'notice detail at '+width);
     await hit('#workspace-btn');
+    const advanced='#workspace-advanced', toggleWrites='#parallel-writes';
+    if(!q(advanced).open)await hit(advanced+' summary');
+    check(!q(toggleWrites).checked && q(advanced).textContent.includes(language==='en'?'staging area':'暂存区冲突'),'risk and default '+width);
+    check(q(advanced).scrollWidth<=q(advanced).clientWidth+1,'advanced fits '+width);
+    await hit(toggleWrites);
+    await until(()=>q(toggleWrites).checked&&!q(toggleWrites).disabled,'enabled '+width);
+    check(writes.at(-1).conversation_id==='chat'&&writes.at(-1).parallel_writes===true,'chat opt-in');
+    await hit(toggleWrites);
+    await until(()=>!q(toggleWrites).checked&&!q(toggleWrites).disabled,'disabled '+width);
+    await hit(advanced+' summary');
     const location='#workspace-location';
     if(!q(location).open)await hit(location+' summary');
     const path=q(location+' .location-path code'), toggle=q('[data-location=toggle]');

@@ -9,6 +9,32 @@ PANEL = Path(__file__).resolve().parents[1] / "plugin/ui/app.html"
 
 @unittest.skipUnless(chromium(), "requires Chromium")
 class ScheduleStopUI(unittest.TestCase):
+    def test_unconfirmed_stop_and_real_wait_budget(self):
+        page = PAGE.split("async function run(){",1)[0] + r"""
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  Object.assign(t,{status:'running',native_session_id:'sid',session_owner:'chat',stop_state:'unknown'});
+  state.sessions=[first];state.focus_dispatch_id='first';
+  for(const language of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
+    const en=language==='en';
+    frame.style.width=width+'px';frame.style.height='640px';state.language=language;
+    t.stop_state='unknown';delete t.waiting_for_idle;
+    await new Promise(resolve=>{frame.onload=resolve;frame.src='panel.html?pending='+language+width});
+    await until(()=>q('.receipt-delivery')?.textContent.includes(en?'Stop unconfirmed':'中止未确认'),'stop status');
+    check(q('.receipt-delivery').getBoundingClientRect().right<=width+1,'status width');
+    delete t.stop_state;
+    t.waiting_for_idle={reason:'running',since:Date.now()-1000,limit_ms:86000};
+    t.updated_ms=Date.now();
+    push();
+    await until(()=>q('.receipt-delivery')?.textContent.includes('/ 86 '),'actual wait budget');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        for theme in ("light","dark"):
+            with self.subTest(theme=theme):
+                self.assertEqual(exercise_panel(PANEL,page.replace("theme:'light'",f"theme:'{theme}'")), "passed")
+
     def test_scheduled_round_confirmation_and_feedback_are_token_bound(self):
         prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", r"""
   const name=data.params?.name;
@@ -38,7 +64,7 @@ async function run(){
     q('#conversation-menu').dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     if(q('#task-picker').open)q('#mt-heading').click();
   };
-  for(const language of ['zh-CN','en'])for(const width of [320,360,780,781,1080]){
+  for(const language of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
     const key=language+width, en=language==='en';
     const label=en?'Stop current run':'中止当前轮次',confirm=en?'Confirm stop for this run':'确认中止当前轮次';
     const hint=en?'Future runs stay scheduled.':'后续计划仍会执行。';
@@ -97,7 +123,9 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>"""
-        self.assertEqual(exercise_panel(PANEL, page), "passed")
+        for theme in ("light","dark"):
+            with self.subTest(theme=theme):
+                self.assertEqual(exercise_panel(PANEL,page.replace("theme:'light'",f"theme:'{theme}'")), "passed")
 
     def test_standalone_browser_posts_only_the_existing_stop_fields(self):
         setup = r"""<script>

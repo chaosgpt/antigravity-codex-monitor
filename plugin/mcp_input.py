@@ -1,4 +1,5 @@
 """Monitor input handling for native Antigravity tools and legacy MCP clients."""
+import hashlib
 import json
 import os
 import sys
@@ -6,14 +7,28 @@ import time
 
 # These are the model-visible tools only. Never add panel-only actions here.
 SCOPED_TOOLS = (
-    "open_codex_monitor", "continue_monitor_dispatch", "get_dispatch_status",
+    "open_codex_monitor", "open_codex_monitor_batch", "continue_monitor_dispatch", "get_dispatch_status",
     "set_monitor_executor", "reply_to_monitor_question", "steer_monitor_dispatch",
     "cancel_monitor_dispatch", "list_dsh_models", "list_omp_models", "list_codex_models",
     "list_dsh_workspaces", "manage_dsh_workspace",
 )
-SESSION_TOOLS = ("list_codex_sessions", "list_dsh_sessions", "read_dsh_session")
+SESSION_TOOLS = ("list_codex_sessions", "list_dsh_sessions", "read_session")
 MODEL_TOOLS = SCOPED_TOOLS + SESSION_TOOLS + ("notify_conversation", "respond_to_dsh_delegation")
 _QUOTED = {json.dumps(tool): tool for tool in MODEL_TOOLS}
+
+
+def continuation_id(args, alerts):
+    """Use the same default ID for a submitted continuation and its host transcript."""
+    fields = [args["conversation_id"], args["parent_dispatch_id"], args["reply"],
+              args.get("expected_parent_revision", ""), args.get("origin", "agent")]
+    fields.extend(args.get(key) for key in ("effort", "codex_speed", "codex_model", "dsh_model",
+                                            "dsh_allow_subagents", "dsh_permission", "mode",
+                                            "omp_model", "omp_allow_subagents"))
+    if alerts:
+        fields.append(alerts)
+    if args.get("ownership") == "keep":
+        fields.append("keep")
+    return "reply-" + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 def _unique(pairs):
@@ -39,7 +54,40 @@ def decode_object(value):
     raise ValueError("Expected a JSON object")
 
 
-def native_schema(schema):
+def _native_property(field):
+    # Eager declarations can express an optional enum by omission. Keep the
+    # nullable version on the SDK tool for existing clients that send null.
+    options = field.get("anyOf", ())
+    if len(options) != 2 or {"type": "null"} not in options or field.get("default") is not None:
+        return field
+    for option in options:
+        if option.get("type") == "string" and "enum" in option:
+            result = {k: v for k, v in field.items() if k not in ("anyOf", "default")}
+            return {**option, **result}
+    return field
+
+
+# Only these generated input labels duplicate names in the two eager tools.
+# Keep the actual tool title, custom field titles and SDK registration intact.
+_DISPATCH_LABELS = {
+    "open_codex_monitor": frozenset({
+        "session_id", "dispatch_id", "conversation_id", "prompt", "cwd", "mode", "effort",
+        "resume_session_id", "codex_speed", "codex_model", "followup_mode", "dsh_model",
+        "dsh_allow_subagents", "omp_model", "omp_allow_subagents", "workspace_mode", "dsh_agent", "dsh_permission", "dsh_mode",
+        "goal_rounds", "receipt_policy", "notify_mode", "report_minutes", "ownership",
+        "expected_owner_revision",
+    }),
+    "continue_monitor_dispatch": frozenset({
+        "parent_dispatch_id", "reply", "dispatch_id", "conversation_id", "expected_parent_revision",
+        "origin", "effort", "codex_speed", "codex_model", "dsh_model", "dsh_allow_subagents",
+        "omp_model", "omp_allow_subagents",
+        "receipt_policy", "notify_mode", "mode", "dsh_permission", "ownership",
+        "expected_owner_revision",
+    }),
+}
+
+
+def native_schema(schema, tool_name=None):
     """Accept a saved payload on the *same* tool, before host type checking.
 
     Keep the SDK's original registration intact for validation after decoding.
@@ -48,13 +96,31 @@ def native_schema(schema):
     result = dict(schema)
     # The desktop host can validate its own display label against the tool
     # schema before running PreToolUse, even when the SDK permits extra keys.
-    result["properties"] = dict(schema["properties"], toolSummary={
-        "type": "string", "description": "Optional Antigravity display label. Ignored by Monitor.",
+    required = result.pop("required", [])
+    properties = {key: field if key in required else _native_property(field)
+                  for key, field in schema["properties"].items()}
+    labels = _DISPATCH_LABELS.get(tool_name)
+    if labels:
+        if result.get("title") == tool_name + "Arguments":
+            result.pop("title")
+        for key, field in properties.items():
+            if key in labels and field.get("title") == key.replace("_", " ").title():
+                properties[key] = {k: v for k, v in field.items() if k != "title"}
+    if tool_name == "open_codex_monitor":
+        label = "Host label only."
+        envelope = "Native only. Use alone. Never nest."
+    elif tool_name == "continue_monitor_dispatch":
+        label = "Host label only. Omit on lazy calls."
+        envelope = "Native only. Object or JSON text alone. Never nest in lazy calls."
+    else:
+        label = "Host display label only. Omit from lazy calls."
+        envelope = "Native only. Object or JSON text alone. Never nest this key inside call_mcp_tool.Arguments."
+    result["properties"] = dict(properties, toolSummary={
+        "type": "string", "description": label,
     }, Arguments={
-        "description": "Only for an existing payload. Pass the complete fields as an object or JSON text, without other fields.",
+        "description": envelope,
         "anyOf": [{"type": "object"}, {"type": "string"}],
     })
-    required = result.pop("required", [])
     if required:
         result["anyOf"] = [{"required": required}, {"required": ["Arguments"]}]
     return result
@@ -72,9 +138,19 @@ def unpack_native(args):
 
 def validated_fields(args, schema):
     """Check the original named-field contract, including types inside text."""
-    from jsonschema import Draft202012Validator
     fields = unpack_native(args)
-    if fields.keys() - schema["properties"].keys() or not Draft202012Validator(schema).is_valid(fields):
+    # The compatibility envelope is for model calls only. The panel sends named
+    # fields through its own UI path and never needs a packed panel credential.
+    if fields.get("origin", "agent") != "agent" or fields.get("run_token") or fields.get("all_history"):
+        raise ValueError("Panel credentials are unavailable in native Arguments")
+    return validate_named(fields, schema)
+
+
+def validate_named(fields, schema):
+    """Apply the same input contract after the host unwraps a lazy call."""
+    from jsonschema import Draft202012Validator
+    if (not isinstance(fields, dict) or fields.keys() - schema["properties"].keys()
+            or not Draft202012Validator(schema).is_valid(fields)):
         raise ValueError("Invalid Monitor fields")
     return fields
 
@@ -130,6 +206,9 @@ def normalize(params):
         name = params["name"]
     for field in ("arguments", "_meta"):
         raw = params.get(field)
+        if field == "arguments" and field in params and raw is None and name in MODEL_TOOLS:
+            diagnostic("stdio", name, field, raw, "refused")
+            return field
         if raw is None or isinstance(raw, dict):
             continue
         try:

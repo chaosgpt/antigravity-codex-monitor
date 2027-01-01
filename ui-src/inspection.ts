@@ -4,7 +4,7 @@ import { syncSelects } from './picker';
 type Pref = {policy:'normal'|'silent'; choice?:string; next_policy?:'normal'|'silent'|null;
   global_policy?:'normal'|'silent'; revision:number};
 type Policy = {stamp:string;allowed:boolean;source:string;choices:string[]};
-type Plan = {report?:boolean;report_revision?:number;converted?:boolean;host?:string;kind?:string;reserved?:string;history?:{host:string;native:string;state:string;modified:string}[];id:string;title:string;prompt:string;rule:string;status:string;due:string;modified:string;execution?:string};
+type Plan = {shared_run?:boolean;turn_key?:string;report?:boolean;report_revision?:number;converted?:boolean;host?:string;kind?:string;reserved?:string;history?:{host:string;native:string;state:string;modified:string}[];id:string;title:string;prompt:string;rule:string;status:string;due:string;modified:string;execution?:string};
 type Automation = {messaging?:{project:string;enabled:boolean;receive:boolean;revision:number;inbox:number;peers:string[];titles:Record<string,string>};policy:Policy;sessions:{sid:string;host:string;online:boolean;preset:string;tools:string;
   handoff?:{source:string;destination:string;phase:string;started:number;finished:number};
   environment?:{revision:number;directory:string;ceiling:string;preset:string;changed:number}[];
@@ -20,7 +20,7 @@ const content=()=>byId('iw-content');
 const actions=()=>byId('iw-actions');
 const status=()=>byId('iw-status');
 const tr=(cn:string,en:string)=>english?en:cn;
-const title=()=>tr('DSH 管理','DSH controls');
+const title=()=>web?tr('定时管理','Schedules'):tr('DSH 管理','DSH controls');
 const names:Record<string,string>={active:'运行中',pending:'准备中',paused:'已暂停',changing:'变更中',offline:'离线',
   stopped:'已停止',expired:'已到期',failed:'失败',queued:'排队中',delivered:'宿主已接收',uncertain:'待核实',
   recorded:'仅记录',sending:'发送中',revoked:'已撤销',cancelled:'已取消',limited:'已限流',merged:'已合并',completed:'已完成',
@@ -28,6 +28,10 @@ const names:Record<string,string>={active:'运行中',pending:'准备中',paused
 const label=(s:string)=>english?(s==='delivered'?'Host accepted':s):(names[s]||s);
 const stamp=(n?:number)=>n?new Date(n).toLocaleString(english?'en-US':'zh-CN'):'—';
 type Overview = {target:string; select:(target:string)=>void};
+type WebTarget={key:string;chat:string;sid:string;token:string;label:string};
+type WebSchedules={resolve:(key?:string)=>WebTarget|undefined;
+  send:(chat:string,token:string,data:Record<string,unknown>)=>Promise<Automation>};
+let web:WebSchedules|undefined, bound:WebTarget|undefined, plans:Automation|undefined;
 let overview:Overview|undefined;
 let owner='', info:Inspection|undefined, english=false, call:Call, caps:Caps|undefined;
 let tab=0, generation=0, opener:HTMLElement|null=null, busy=false, loading=false;
@@ -81,7 +85,7 @@ function disclosure(parent:HTMLElement,key:string,symbol:keyof typeof symbols,ti
   return row;
 }
 function invalidate(){
-  generation++;reading.clear();caps=undefined;
+  generation++;reading.clear();caps=undefined;plans=undefined;bound=undefined;
   busy=false;loading=false;
   content().replaceChildren();actions().replaceChildren();status().textContent='';
   byId('iw-owner').textContent='';
@@ -96,32 +100,39 @@ function close(){
 }
 function entry(){
   const el=byId('inspection-entry');
-  el.hidden=!owner && !overview;
+  el.hidden=web?!web.resolve():!owner && !overview;
   el.querySelector('span')!.textContent=title();
-  el.title=tr('回执、通知与定时、提醒记录和审批','Receipts, notifications, schedules, alerts and approvals');
+  el.title=web?tr('管理所选任务所属对话的定时计划','Manage schedules for the selected task’s chat'):tr('回执、通知与定时、提醒记录和审批','Receipts, notifications, schedules, alerts and approvals');
   const silent=info?.preferences?.policy==='silent';
   el.querySelector('small')!.textContent=silent?tr('静默','Silent'):'';
-  byId('inspection-shortcut').textContent=title()+' →';
-  byId('menu-watch-task').querySelector('span')!.textContent=tr('通知与定时','Notifications & schedules');
+  byId('inspection-shortcut').textContent=title();
+  byId('menu-watch-task').querySelector('span')!.textContent=web?title():tr('通知与定时','Notifications & schedules');
 }
-export function renderInspection(chat:string, data:Inspection|undefined, en:boolean, send:Call, scope?:Overview){
+export function renderInspection(chat:string, data:Inspection|undefined, en:boolean, send:Call, scope?:Overview, browser?:WebSchedules){
   if(!byId('inspection-entry')||!sheet())return;
   const changed=owner!==chat || english!==en || overview?.target!==scope?.target;
-  if(changed && sheet().open)close();
+  if(sheet().open && (changed || (bound && browser?.resolve(bound.key)?.token!==bound.token)))close();
+  web=browser;
   owner=chat; info=data;english=en;call=send;overview=scope;entry();
 }
 export function openInspection(i=0,id='',from?:HTMLElement,next=false){
   const d=sheet();
-  if((!owner && !overview) || d.open || document.querySelector('dialog[open]'))return;
-  invalidate();opener=from||byId('more-btn');tab=i;nextOnly=next;
+  const target=web?.resolve(id||undefined);
+  if((web?!target:!owner && !overview) || d.open || document.querySelector('dialog[open]'))return;
+  invalidate();bound=target;opener=from||byId('more-btn');tab=bound?1:i;nextOnly=next;
   receipt=info?.preferences?.policy||'normal';
   byId('inspection-title').textContent=title();
-  byId('iw-owner').textContent=tr('当前对话：','Current chat: ')+owner.slice(0,8);
+  const chat=byId('iw-owner');
+  chat.textContent=bound?tr('管理对话：','Managing chat: ')+bound.label:tr('当前对话：','Current chat: ')+owner.slice(0,8);
+  chat.title=bound?.chat||'';
   const x=byId('iw-close'); x.setAttribute('aria-label',tr('关闭','Close'));x.onclick=close;
   d.oncancel=e=>{e.preventDefault();close()};
   d.onclose=()=>{if(!d.open && (content().childNodes.length || byId('iw-approvals').childNodes.length))invalidate()};
   d.onclick=e=>{if(e.target===d && e.clientX<d.getBoundingClientRect().left)close()};
-  d.querySelector('nav')!.hidden=!!overview;
+  d.querySelector('nav')!.hidden=!!overview||!!bound;
+  if(bound){
+    d.showModal();x.focus({preventScroll:true});void inspect();return;
+  }
   if(overview){
     const {target,select}=overview;
     byId('iw-owner').textContent=tr('全部历史','All history');
@@ -141,15 +152,33 @@ export function openInspection(i=0,id='',from?:HTMLElement,next=false){
   });
   d.showModal(); x.focus({preventScroll:true});void inspect();
 }
+function sendWeb(data:Record<string,unknown>){
+  if(!bound || !web || web.resolve(bound.key)?.token!==bound.token)throw Error();
+  return web.send(bound.chat,bound.token,data);
+}
 async function inspect(){
-  const seq=generation;loading=true;status().textContent='';draw();
+  if(loading||busy)return;
+  const seq=generation;loading=true;status().textContent='';
+  const refresh=!!bound && !!plans;
+  if(refresh)content().querySelectorAll('button').forEach(b=>b.disabled=true);
+  else draw();
   try{
-    const res=await call('inspect','',0,{});
+    if(bound){
+      const result=await sendWeb({operation:'inspect'});
+      if(seq===generation)plans=result;
+    }else{
+      const res=await call('inspect','',0,{});
+      if(seq!==generation)return;
+      if(!Number.isInteger(res?.revision))throw Error();
+      caps=res;plans=res.automation;receipt=savedReceipt(res);
+    }
+  }catch(e){
     if(seq!==generation)return;
-    if(!Number.isInteger(res?.revision))throw Error();
-    caps=res;receipt=savedReceipt(res);
-  }catch{if(seq===generation)status().textContent=tr('无法读取设置，请检查 MCP 和当前对话。','Check MCP and the current conversation.')}
-  finally{if(seq===generation){loading=false;draw()}}
+    if(bound){
+      plans=undefined;
+      status().textContent=tr('无法读取计划，请刷新并核对原对话。','Unable to load schedules. Refresh and check the original chat. ')+String((e as Error).message||'').slice(0,120);
+    }else status().textContent=tr('无法读取设置，请检查 MCP 和当前对话。','Check MCP and the current conversation.');
+  }finally{if(seq===generation){loading=false;draw(refresh)}}
 }
 async function save(op:string,data:Record<string,unknown>={}){
   if(busy)return;
@@ -188,7 +217,7 @@ function draw(keep=false){
   if(tab===2){
     alerts(c,expanded);
   }else if(loading){node(c,'p',tr('正在核对当前对话…','Checking this chat…'))}
-  else if(tab===1 && caps?.automation)automation(caps.automation);
+  else if(tab===1 && plans)automation(plans,!keep);
   else if(!caps){button(foot,tr('重新检查','Check again'),inspect)}
   else if(tab===0)receipts(caps);
   else unavailable(tr('请重载 Monitor。','Reload Monitor.'));
@@ -198,22 +227,29 @@ function draw(keep=false){
   if(busy)sheet().querySelectorAll('#iw-content :is(input,select,button,textarea),#iw-actions button').forEach(b=>b.setAttribute('disabled',''));
 }
 async function automate(data:Record<string,unknown>){
-  if(busy||!caps)return;
+  if(busy||loading||!plans)return;
   const seq=generation;busy=true;
   status().textContent=tr('请核对本机确认窗口。','Review the local confirmation.');
   sheet().querySelectorAll<HTMLButtonElement>('#iw-content button,#iw-actions button').forEach(b=>b.disabled=true);
   try{
-    const result=await call('automation','',0,data);
-    if(seq!==generation||!caps)return;
+    const result=bound ? await sendWeb(data) : await call('automation','',0,data);
+    if(seq!==generation||!plans)return;
     if(!Array.isArray(result?.sessions))throw Error();
-    caps.automation=result;
+    plans=result;
+    if(caps)caps.automation=result;
     status().textContent=tr('已更新。','Updated.');
   }catch(e){
-    if(seq===generation)status().textContent=tr('未确认，请刷新后核对。','Unconfirmed. Refresh to check.')+String((e as Error).message||'').slice(0,120);
+    if(seq!==generation)return;
+    const message=String((e as Error).message||'');
+    if(message.includes('declined'))status().textContent=tr('已取消，计划未变。','Cancelled. No change.');
+    else{
+      if(bound)plans=undefined;
+      status().textContent=tr('未确认，请刷新后核对。','Unconfirmed. Refresh to check. ')+message.slice(0,120);
+    }
   }finally{if(seq===generation){busy=false;draw(true)}}
 }
 
-function automation(data:Automation){
+function automation(data:Automation,initial:boolean){
   const c=content();
   const mode=(p:Policy)=>p.allowed?tr('已允许','Allowed'):tr('未允许','Off');
   const names=[tr('全局','Global'),tr('当前对话','Current chat'),tr('会话','Session')];
@@ -230,25 +266,30 @@ function automation(data:Automation){
     button(group,tr('保存','Save'),()=>automate({operation:'policy',sid,scope,choice:select.value,
       stamp:p.stamp}),'','policy-'+scope);
   }
-  heading(c,tr('主动通知','Notifications'),'refresh-plans');
-  node(c,'p',tr('只想允许这一轮发通知？派单时在授权弹窗里选择「仅本次」即可。','To allow notifications for one turn, choose “This turn” in the permission dialog when you send the task.'));
-  const settings=disclosure(node(c,'div','','iw-group'),'defaults','settings',
-    tr('对话与全局设置','Chat & global'),'',mode(data.policy));
-  settings.dataset.allowed=String(data.policy.allowed);
-  access(settings,data.policy,1);access(settings,data.policy,0);
-  const project=data.messaging;
-  if(project?.project){
-    const group=disclosure(node(c,'div','','iw-group'),'project','settings',tr('项目内通信','Project messages'),
-      project.enabled?tr('已开启','On'):tr('已关闭','Off'));
-    node(group,'p',tr('只允许同一项目的对话互发消息。派单归属和审批权保持不变。','Only chats in this project may exchange messages. Ownership and approvals stay with the original chat.'));
-    const actions=node(group,'div','','iw-project-actions');
-    button(actions,project.enabled?tr('关闭项目互发','Disable project messages'):tr('开启项目互发','Enable project messages'),
-      ()=>automate({operation:'messaging',scope:'project',enabled:!project.enabled,revision:project.revision,project:project.project}),'','project-messages');
-    button(actions,project.receive?tr('本对话拒收','Mute this inbox'):tr('本对话允许接收','Unmute this inbox'),
-      ()=>automate({operation:'messaging',scope:'inbox',enabled:!project.receive,revision:project.inbox,project:project.project}),'','mute-inbox');
-    const peers=node(group,'details','','iw-peers');
-    node(peers,'summary',tr('查看对话 ID','Find a chat ID'));
-    for(const id of project.peers)node(peers,'p',[project.titles[id],id].filter(Boolean).join(' · '));
+  if(bound){
+    heading(c,tr('定时计划','Schedules'),'refresh-plans');
+    node(c,'p',tr('更改计划前，请在本机确认窗口核对对话、会话和计划。','Check the chat, session and schedule in the local confirmation window.'));
+  }else{
+    heading(c,tr('主动通知','Notifications'),'refresh-plans');
+    node(c,'p',tr('只想允许这一轮发通知？派单时在授权弹窗里选择「仅本次」即可。','To allow notifications for one turn, choose “This turn” in the permission dialog when you send the task.'));
+    const settings=disclosure(node(c,'div','','iw-group'),'defaults','settings',
+      tr('对话与全局设置','Chat & global'),'',mode(data.policy));
+    settings.dataset.allowed=String(data.policy.allowed);
+    access(settings,data.policy,1);access(settings,data.policy,0);
+    const project=data.messaging;
+    if(project?.project){
+      const group=disclosure(node(c,'div','','iw-group'),'project','settings',tr('项目内通信','Project messages'),
+        project.enabled?tr('已开启','On'):tr('已关闭','Off'));
+      node(group,'p',tr('只允许同一项目的对话互发消息。派单归属和审批权保持不变。','Only chats in this project may exchange messages. Ownership and approvals stay with the original chat.'));
+      const actions=node(group,'div','','iw-project-actions');
+      button(actions,project.enabled?tr('关闭项目互发','Disable project messages'):tr('开启项目互发','Enable project messages'),
+        ()=>automate({operation:'messaging',scope:'project',enabled:!project.enabled,revision:project.revision,project:project.project}),'','project-messages');
+      button(actions,project.receive?tr('本对话拒收','Mute this inbox'):tr('本对话允许接收','Unmute this inbox'),
+        ()=>automate({operation:'messaging',scope:'inbox',enabled:!project.receive,revision:project.inbox,project:project.project}),'','mute-inbox');
+      const peers=node(group,'details','','iw-peers');
+      node(peers,'summary',tr('查看对话 ID','Find a chat ID'));
+      for(const id of project.peers)node(peers,'p',[project.titles[id],id].filter(Boolean).join(' · '));
+    }
   }
   const quota=node(c,'p',tr('关闭通知后，定时计划仍会运行并消耗额度。','Schedules still run and use quota when notifications are off.'),'iw-info');
   icon(quota,'info');
@@ -289,7 +330,9 @@ function automation(data:Automation){
   node(c,'p',tr('在 DSH 任务里写明检查内容、间隔和停止条件，即可创建计划。','To schedule a check, tell DSH what to check, how often and when to stop.'));
   const list=node(c,'div','','iw-group');
   if(!data.sessions.length)node(list,'p',tr('本对话暂无 DSH 会话。','No DSH sessions in this chat yet.'),'iw-empty');
-  for(const s of data.sessions){
+  const sid=bound?.sid;
+  const sessions=sid ? [...data.sessions].sort((a,b)=>Number(b.sid===sid)-Number(a.sid===sid)) : data.sessions;
+  for(const s of sessions){
     if(s.host==='goal'){
       const entry=disclosure(list,s.sid,'clock','Goal',s.sid,mode(s.policy));
       entry.dataset.allowed=String(s.policy.allowed);
@@ -298,9 +341,11 @@ function automation(data:Automation){
     }
     const host=s.host==='sdk'?'SDK':tr('桌面','Desktop');
     const count=s.plans.length;
-    const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+tr('（',' (')+s.preset+tr('）',')'),
+    const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+tr('（',' (')+s.preset+tr('）',')')+
+      (bound?(' · '+s.sid.slice(-8)):''),
       (s.online?tr('在线','Online'):tr('离线','Offline'))+tr('，共 ',', ')+count+tr(' 个计划',count===1?' schedule':' schedules')+
       (s.pending?.length?tr('，',', ')+s.pending.length+tr(' 项待核对',' to review'):''),mode(s.policy));
+    if(initial && sid===s.sid)row.open=true;
     row.dataset.allowed=String(s.policy.allowed);
     node(row,'small',s.sid);
     if(s.handoff){
@@ -321,7 +366,7 @@ function automation(data:Automation){
       node(row,'p',tr('计划创建结果未确认。请先核对原宿主，避免重复创建。','Schedule creation unconfirmed. Check the original host before retrying.'));
       button(row,tr('核对创建结果','Review creation'),()=>automate({operation:'review',sid:s.sid,key}),'','review-creation');
     }
-    access(row,s.policy,2,s.sid);
+    if(!bound)access(row,s.policy,2,s.sid);
     for(const plan of s.plans){
       const group=node(row,'section','','iw-session');
       node(group,'h3',plan.title);
@@ -351,6 +396,12 @@ function automation(data:Automation){
       if(['active','paused','inactive'].includes(plan.status)){
         const active=plan.status==='active',op=active?'pause':'resume';
         button(group,active?tr('暂停','Pause'):tr('恢复','Resume'),()=>modify(op),'','schedule-'+op);
+      }
+      if(plan.shared_run)node(group,'p',tr('多个计划共用当前轮。单独暂停此计划不会中止本轮。','Several schedules share this run. Pausing this schedule leaves the current run in progress.'));
+      if(plan.turn_key && plan.kind==='this_session' && plan.execution==='running' && plan.status==='active'){
+        const key=plan.turn_key;
+        button(group,tr('暂停并中止当前轮','Pause and stop current run'),
+          ()=>modify('pause_and_stop',{turn_key:key}),'','schedule-pause-stop');
       }
       button(group,tr('停止并删除','Stop and delete'),()=>modify('delete'),'','schedule-delete');
       const edit=node(group,'details');edit.dataset.key=plan.id;

@@ -1,4 +1,5 @@
 import { language } from './language';
+import { syncSelects } from './picker';
 
 type Branch = {sid:string; attempt:string; root:string; parent:string; name:string; task:string; state:string;
   activity:number; mode:string; token?:string; delivery?:string[]};
@@ -192,8 +193,8 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, comp
         compose.innerHTML=`<textarea rows="2" maxlength="4000" placeholder="${text('给子代理的消息','Message to subagent')}" aria-label="${text('给子代理的消息','Message to subagent')}"></textarea>
           <div><select aria-label="${text('投递方式','Delivery')}">${modes.map(mode=>
             `<option value="${esc(mode)}">${esc(label(mode))}</option>`).join('')}</select>
-          <button type="button">${text('发送给子代理','Send to subagent')}</button></div>`;
-        const input=compose.querySelector('textarea')!, select=compose.querySelector('select')!, button=compose.querySelector('button')!;
+          <button type="button" class="branch-send">${text('发送给子代理','Send to subagent')}</button></div>`;
+        const input=compose.querySelector('textarea')!, select=compose.querySelector('select')!, button=compose.querySelector<HTMLButtonElement>('.branch-send')!;
         input.value=draft.text;select.value=draft.mode;
         input.oninput=()=>{draft.text=input.value;draft.request=undefined;draft.uncertain=false;draft.error='';button.disabled=!draft.text.trim();};
         select.onchange=()=>{draft.mode=select.value;draft.request=undefined;};
@@ -225,8 +226,9 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, comp
       if(!input)return;
       if(input.value!==draft.text)input.value=draft.text;
       input.readOnly=!!draft.busy;
-      compose.querySelector('button')!.disabled=!!draft.busy||!!draft.uncertain||!draft.text.trim()||!modes.includes(draft.mode);
+      compose.querySelector<HTMLButtonElement>('.branch-send')!.disabled=!!draft.busy||!!draft.uncertain||!draft.text.trim()||!modes.includes(draft.mode);
       compose.querySelector('select')!.disabled=!!draft.busy||!!draft.uncertain;
+      syncSelects(compose);
     }
     function choose(b:Branch) {
       if(selected&&keyOf(selected)===keyOf(b))return;

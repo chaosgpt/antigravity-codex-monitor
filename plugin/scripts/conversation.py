@@ -15,7 +15,10 @@ def upgrade_input(server_name, conversation, args):
     # The App publishes the schema of its active tools. Older clients omit the follow-up parameter.
     schema = Path.home()/'.gemini/antigravity/mcp'/server_name/'open_codex_monitor.json'
     try:
-        if schema.is_file() and 'followup_mode' in json.loads(schema.read_bytes())['parameters']['properties']:
+        # A CLI-only install and a fresh App can both lack the schema cache.
+        # Only a positively identified legacy schema needs the upgrade bridge.
+        properties = json.loads(schema.read_bytes())['parameters']['properties']
+        if not isinstance(properties, dict) or 'followup_mode' in properties:
             return
         sys.path.insert(0, str(root))
         import runpy
@@ -54,9 +57,11 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
     allow = {"decision": "allow"}
     call = event.get("toolCall") or {}
     name = str(call.get("name", ""))
-    args = call.get("args") or {}
+    args = call.get("args", {})
     wrapped = name == "call_mcp_tool"
     if wrapped:
+        if not isinstance(args, dict):
+            return allow  # Cannot establish which service the host is calling.
         tool = args.get("ToolName")
         operation = str(tool).strip('"')
         ours = (args.get("ServerName") in (server_name, json.dumps(server_name))
@@ -68,12 +73,16 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
                 operation = name[len(prefix):]
                 break
         ours = operation in MODEL_TOOLS
+        if not isinstance(args, dict):
+            if ours:
+                return {"decision": "deny", "reason": "Tool arguments must be an object."}
+            return allow
         # Antigravity supplies display metadata outside the MCP input.
         if isinstance(args.get("toolSummary"), str):
             args = {k: v for k, v in args.items() if k != "toolSummary"}
 
     if (ours or not wrapped) and any(operation == tool or operation.endswith("_" + tool)
-                                     for tool in ("control_dsh_approvals", "approve_dsh_action")):
+                                     for tool in ("control_dsh_approvals", "approve_dsh_action", "control_session_access", "save_workspace_mode")):
         return {"decision": "deny", "reason": "Use the Monitor panel for personal approvals."}
     if not ours or operation not in MODEL_TOOLS:
         if not wrapped and operation.endswith("_respond_to_dsh_delegation"):
@@ -89,8 +98,11 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
     if packed:
         raw = args.get("Arguments", {})
         try:
+            if wrapped and ("Arguments" not in args or args.keys() - {"ServerName", "ToolName", "Arguments", "toolSummary"}
+                            or not isinstance(args.get("toolSummary", ""), str)):
+                raise ValueError("Unexpected outer fields")
             fields = decode_object(raw) if wrapped else unpack_native(args)
-            if "Arguments" in fields:
+            if fields.keys() & {"Arguments", "ServerName", "ToolName", "toolSummary"}:
                 raise ValueError("Unexpected nested wrapper")
         except (ValueError, RecursionError):
             diagnostic("hook", operation, "Arguments", raw, "refused")
@@ -99,6 +111,10 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
             diagnostic("hook", operation, "Arguments", raw, "decoded")
     else:
         fields = args
+
+    if (fields.get("origin", "agent") != "agent" or fields.get("run_token")
+            or fields.get("all_history") or "proof" in fields):
+        return {"decision": "deny", "reason": "Monitor panel and host credentials are reserved."}
 
     # Every input form uses the same identity, proof and delegation checks.
     scoped = dict(fields)
@@ -109,6 +125,12 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         # old App and adds an undeclared monitor_upgrade_followup field.
         if operation == "open_codex_monitor" and (wrapped or not packed):
             upgrade_input(server_name, cid, scoped)
+    if operation == "read_session":
+        try:
+            import session_cursor
+            scoped["proof"] = session_cursor.attest(event, fields, server_name)
+        except (ValueError, TypeError, KeyError, sqlite3.Error, OSError, RecursionError):
+            return {"decision":"deny", "reason":"Use read_session from a verified Monitor chat. Check fields and reload the plugin."}
     if operation == "notify_conversation":
         try:
             import dsh_notices
@@ -134,7 +156,10 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
     if operation in ("open_codex_monitor", "continue_monitor_dispatch") and any(
             scoped.get(k) is not None for k in ("receipt_policy", "notify_mode")):
         import dsh_alerts
-        dsh_alerts.attest(event, scoped)
+        try:
+            dsh_alerts.attest(event, scoped)
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
+            return {"decision": "deny", "reason": "Invalid or unavailable DSH receipt or notification options."}
 
     if packed:
         if scoped != args.get("Arguments"):

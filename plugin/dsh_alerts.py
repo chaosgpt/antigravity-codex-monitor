@@ -89,7 +89,7 @@ def attest(event, args):
     issue(owner, args, spec)
 
 
-def issue(owner, args, spec):
+def issue(owner, args, spec, *, recipient=""):
     import followup_hook
     path = ticket(owner, args, spec)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -98,7 +98,10 @@ def issue(owner, args, spec):
     for old in path.parent.iterdir():
         if re.fullmatch('[a-f0-9]{64}', old.name) and old.stat().st_mtime < time.time() - 180:
             old.unlink(missing_ok=True)
-    followup_hook.save(path, {'issued': routing.now_ms(), 'challenge': secrets.token_hex(16)})
+    proof = {'issued': routing.now_ms(), 'challenge': secrets.token_hex(16)}
+    if recipient:
+        proof["recipient"] = recipient
+    followup_hook.save(path, proof)
 
 
 def authorize(args):
@@ -120,6 +123,12 @@ def authorize(args):
         raise ValueError("This option needs the updated Antigravity App hook and original conversation.") from exc
     finally:
         claimed.unlink(missing_ok=True)
+    # Only the locally confirmed panel grant can supply a third-party
+    # destination. Include it in the replay digest, never in the model schema.
+    if proof.get("recipient"):
+        if args.get("origin") != "panel" or args.get("ownership") != "switch" or not args.get("parent_dispatch_id"):
+            raise ValueError("Invalid panel receipt destination.")
+        spec["recipient"] = routing.identity(proof["recipient"])
     if spec['notify']=='session':
         with routing.connection() as db:
             old = policy(db, args.get('dispatch_id'))
@@ -156,7 +165,7 @@ def bind(db, owner, dispatch, requested, *, parent=None, followup_mode=''):
         raise ValueError('Use notify_mode="session" or "off".')
     if mode == 'silent' or notify != 'off':
         if event_followup.requested_mode(followup_mode) == 'timer' or not event_followup.register_in_transaction(db, owner, dispatch):
-            raise ValueError("DSH silent receipts and alerts require a live App sidecar. Timer mode cannot stay silent.")
+            raise ValueError("Silent receipts and alerts require a live App sidecar. Timer mode cannot stay silent.")
     install(db)
     db.execute("INSERT INTO monitor_receipt_policy(dispatch,policy,notify,request) VALUES(?,?,?,?)",
                (dispatch, mode, notify, digest(requested)))
@@ -212,7 +221,11 @@ def check_start(db, job, executor, options=None, *, retry=False, panel_receipt=N
         p = freeze_receipt(db, job, p, panel_receipt)
     if not p:
         return
-    if executor != 'dsh':
+    # Codex supports per-reply delivery only. DSH defaults and session grants stay DSH-only.
+    panel_reply = (executor == 'codex' and p['notify'] == 'off'
+                   and 'parent_dispatch_id' in job.keys() and job['parent_dispatch_id']
+                   and (job['origin'] == 'panel' or p['request'] == digest(None)))
+    if executor != 'dsh' and not panel_reply:
         raise ValueError("Monitor receipt and notification options require DSH.")
     import event_followup
     if p['notify'] not in ('session','off'):
@@ -225,9 +238,9 @@ def check_start(db, job, executor, options=None, *, retry=False, panel_receipt=N
             raise ValueError("Start a compatible native DSH host first.")
     if requires_events(db, job['id']):
         if not event_followup.available(db, job['conversation']) or not event_followup.watched(db, job['id']):
-            raise ValueError("DSH events unavailable. Dispatch was not started.")
+            raise ValueError("App events unavailable. Dispatch was not started.")
         try:
-            record = json.loads((routing.database().parent / '.monitor-listener.json').read_bytes())
+            record = event_followup.read_listener_record()
         except (OSError, ValueError):
             record = {}
         if record.get('dsh_alerts') != 2:
@@ -235,7 +248,13 @@ def check_start(db, job, executor, options=None, *, retry=False, panel_receipt=N
 
 
 def suppress(db, receipt, token):
-    if (receipt.get('executor') != 'dsh' or receipt['status'] != 'completed'
+    if receipt.get('executor') == 'codex':
+        if not db.execute("SELECT 1 FROM jobs WHERE id=? AND executor='codex' AND parent_dispatch_id IS NOT NULL",
+                          (receipt['dispatch_id'],)).fetchone():
+            return False
+    elif receipt.get('executor') != 'dsh':
+        return False
+    if (receipt['status'] != 'completed'
             or receipt['interaction_state'] != 'completed' or receipt.get('pending_questions') or receipt.get('goal')
             or receipt.get('truncated') and not receipt.get('final_message')
             or (receipt.get('final_message') or '').rstrip().endswith(('?', '？'))):

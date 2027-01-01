@@ -11,7 +11,7 @@ export function apply(ctx) {
     for await (const chunk of process.stdin) input.push(chunk);
     const req = JSON.parse(Buffer.concat(input).toString('utf8'));
     if (req.action === 'capabilities') return send(await capabilities(ctx));
-    if (['sessions', 'read', 'inspect'].includes(req.action))
+    if (['sessions', 'read', 'inspect', 'sessionEvents'].includes(req.action))
       return send({ type: 'result', data: await control(ctx, req) });
     const controller = new AbortController();
     return runNative(ctx, req, send, controller.signal);

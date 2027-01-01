@@ -41,6 +41,8 @@ def canonical_key(path):
 
 def paths_overlap(first, second):
     # Path compares complete components, including drive/UNC roots and Windows case.
+    if str(first) == str(second):
+        return True
     a, b = physical_path(first), physical_path(second)
     return a.is_relative_to(b) or b.is_relative_to(a)
 
@@ -55,8 +57,12 @@ def scratch_session(path, root):
     path = workspace_path(path)
     if path == root:
         return True
-    return ((path.parent in (root / "codex-tasks", root / "dsh-tasks") and path.name.startswith("task-"))
-            or (path.parent in (root / "conversations", external_root() / "conversations") and path.name.startswith("chat-")))
+    # History checks every workspace. Resolve the external directory only for
+    # conversation paths that might actually be managed there.
+    if path.name.startswith("task-"):
+        return path.parent in (root / "codex-tasks", root / "dsh-tasks")
+    return path.name.startswith("chat-") and (
+        path.parent == root / "conversations" or path.parent == external_root() / "conversations")
 
 
 def load_codex_dispatches(path):
@@ -238,8 +244,27 @@ def external_enabled(db, owner):
     return bool(db.execute("SELECT 1 FROM workspace_locations WHERE owner=?", (owner,)).fetchone())
 
 
+def parallel_writes_enabled(db, owner):
+    if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_parallel_writes'").fetchone():
+        return False
+    return bool(db.execute("SELECT 1 FROM workspace_parallel_writes WHERE owner=?", (owner,)).fetchone())
+
+
+def configure_parallel_writes(owner, mode, enabled):
+    routing.identity(owner)
+    with routing.connection(True) as db:
+        if type(enabled) is not bool or mode != routing.conversation_workspace_mode(db, owner):
+            raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
+        db.execute("CREATE TABLE IF NOT EXISTS workspace_parallel_writes(owner TEXT PRIMARY KEY)")
+        if enabled:
+            db.execute("INSERT OR IGNORE INTO workspace_parallel_writes VALUES (?)", (owner,))
+        else:
+            db.execute("DELETE FROM workspace_parallel_writes WHERE owner=?", (owner,))
+
+
 def workspace_location(db, owner):
-    info = dict(enabled=external_enabled(db, owner), root=str(external_root()), candidates=[])
+    info = dict(enabled=external_enabled(db, owner), parallel_writes=parallel_writes_enabled(db, owner),
+                root=str(external_root()), candidates=[])
     if not db or not owner or db.execute("PRAGMA user_version").fetchone()[0] < 18:
         return info
     seen = set()
@@ -416,7 +441,7 @@ def select_mode(db, job, *, confirmed=None):
             WHERE l.conversation<>? AND l.kind='workspace' AND j.status='running'""",
             (job["conversation"],)).fetchall()
         if peers:
-            repo = git_root(Path(job["cwd"]), writing=True)
+            repo = _repo_for_job(job, Path(job["cwd"]), True)
             if repo and any(paths_overlap(repo, p) for pair in peers for p in pair if p):
                 return "worktree"
     return requested or default
@@ -1019,6 +1044,12 @@ class WorkspacePlan:
                       for key, value in record.items()})
 
 
+def _repo_for_job(job, cwd, writing):
+    if "_batch" in job and cwd == Path(job["cwd"]):
+        return job["_batch"].repository(cwd, writing)
+    return git_root(cwd, writing=writing)
+
+
 def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), parallel_write=False,
                            busy_sources=(), db=None):
     root = scratch_root()
@@ -1064,12 +1095,19 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
     parent = base / "worktrees"
     if not writing and (reuse or (job["resume"] and not checkout_parent(cwd))):
         return WorkspacePlan(cwd, resume_source=native)
-    repo = git_root(cwd, writing=writing)
+    repo = _repo_for_job(job, cwd, writing)
     if repo is None or reuse:
         return WorkspacePlan(cwd, resume_source=native, plain_folder=writing and repo is None)
     managed = repo.parent in (root / "worktrees", external_root() / "worktrees")
     if managed:
-        if repo.parent != parent or job["resume"] and db is not None:
+        # An explicit review reads the checkout exactly as the writer left it.
+        # Mapping it back to the source would re-seed files and the Git index.
+        # Explicit opt-in uses an existing checkout as-is, even for the first
+        # writer. Two back-to-back requests must never re-seed a shared tree.
+        # Requests from the source still use the parallel checkout selector.
+        joining = (writing and job["cwd"] and checkout_parent(physical_path(job["cwd"]))
+                   and parallel_writes_enabled(db, conversation))
+        if joining or not writing or repo.parent != parent or job["resume"] and db is not None:
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
         # A resumed worker may point directly at a checkout created before submodules were seeded.
         for field in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0"):
@@ -1107,9 +1145,13 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
     if not writing and not managed and db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 18:
         # A fresh read of this project should inspect the last actual edit,
         # even if Auto isolated it or the user has since changed the mode.
+        # An in-place writer (including Auto) has its directory at reservation.
+        # Don't send a concurrent review to an older checkout during startup.
         previous = db.execute("""SELECT workspace_checkout FROM jobs WHERE conversation=? AND mode='write'
             AND workspace_source=? AND workspace_checkout IS NOT NULL AND id!=?
-            AND json_extract(trace,'$.workdir') IS NOT NULL ORDER BY started DESC,rowid DESC LIMIT 1""",
+            AND (json_extract(trace,'$.workdir') IS NOT NULL
+                 OR (status='running' AND workspace_checkout=workspace_source))
+            ORDER BY started DESC,rowid DESC LIMIT 1""",
             (conversation, str(repo), job["id"])).fetchone()
         if previous:
             last = workspace_path(previous[0])
@@ -1132,6 +1174,14 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
     directory = physical_path(target / relative)
     if physical_path(target) != target or not directory.is_relative_to(target):
         raise ValueError(localize("任务路径超出会话工作树：{0}", target / relative))
+    if not writing:
+        # A source-based review can be admitted before a writer resumes here.
+        # Verify the existing link, but never plan a checkout expansion for a reader.
+        if not _linked(repo, target):
+            raise ValueError(localize("会话的 Git 工作树不可用：{0}", target))
+        if not directory.is_dir():
+            return WorkspacePlan(cwd, resume_source=native)
+        return WorkspacePlan(directory, repo=target, resume_source=native)
     return WorkspacePlan(directory, repo, target, relative, managed, resume_source=native,
                          parallel_source=parallel_source)
 
@@ -1427,6 +1477,11 @@ def _coverage_tables(lock):
 def working_directory(job, resume_directory=None, *, plan=None, created=None):
     plan = plan or plan_working_directory(job, resume_directory)
     check_plan(plan)
+    if plan.target and job["mode"] == "read-only":
+        # Plans persisted by older workers may still request preparation.
+        if not plan.directory.is_dir() or not _linked(plan.repo, plan.target):
+            raise ValueError(localize("会话的 Git 工作树不可用：{0}", plan.target))
+        return plan.directory
     if plan.plain_folder:
         require_plain_workspace(plan.directory)
     if plan.create:

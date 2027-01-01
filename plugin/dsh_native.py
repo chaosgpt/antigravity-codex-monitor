@@ -6,10 +6,13 @@ import hmac
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -65,9 +68,11 @@ def models():
     return None
 
 
-def desktop_rows(body, timeout=None):
+def desktop_rows(body, timeout=None, *, connected=None):
     sock, key, nonce = connect(body.pop("host"))
     with sock:
+        if connected is not None:
+            connected(sock)
         raw = json.dumps(body, ensure_ascii=False).encode()
         sig = hmac.digest(key, nonce.encode() + raw, "sha256").hex()
         sock.sendall(sig.encode() + raw + b"\n")
@@ -78,6 +83,62 @@ def desktop_rows(body, timeout=None):
             if row.get("type") == "closed":
                 return
         raise ValueError("Desktop disconnected. Check the session before retrying.")
+
+
+class HostStream:
+    """One authenticated socket owned by a single dispatch worker, with no CLI child.
+
+    The resident host owns execution. Closing this socket only releases the client.
+    The dispatch worker still requests and verifies native cancellation by attempt.
+    """
+    def __init__(self, body, withdrawn):
+        self.body = body
+        self.withdrawn = withdrawn
+        self.lines = queue.Queue()
+        self.lock = threading.Lock()
+        self.sock = None
+        self.stopped = False
+        self.code = 1
+        self.reader = threading.Thread(target=self._read, name="monitor-dsh-stream", daemon=True)
+
+    def _connected(self, sock):
+        with self.lock:
+            if self.stopped or self.withdrawn():
+                raise OSError("Stopped before native submission.")
+            self.sock = sock
+
+    def _read(self):
+        try:
+            for row in desktop_rows(json.loads(self.body), connected=self._connected):
+                if row.get("type") == "closed":
+                    self.code = 0 if row.get("ok") else 1
+                    break
+                self.lines.put(json.dumps(row))
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, AttributeError, sqlite3.Error) as exc:
+            self.lines.put(json.dumps(dict(type="error",message=str(exc))))
+        finally:
+            self.lines.put(None)
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            if self.sock:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Already closed by the native endpoint.
+
+    def wait(self):
+        self.reader.join()
+        return self.code
+
+    def __enter__(self):
+        self.reader.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        self.reader.join(timeout=4)
 
 
 @lru_cache(maxsize=16)
@@ -388,6 +449,12 @@ def prepare(job, trace, private, env, *, action="run"):
     if host:
         if host.get("role") == "sdk" and action == "run" and not body["noSubagents"]:
             body["childModels"] = dsh_subagent_models.inherited("sdk-preset", env)
+        if action == "run" and job.get("attempt_id") and job.get("conversation") and job.get("id"):
+            if host.get("dispatchStop") != 1 or not host.get("instance"):
+                raise ValueError("Reload the DSH bridge for verified cancellation. No prompt submitted.")
+            body.update(owner=job["conversation"], dispatch=job["id"])
+            trace["dsh_host"] = dict(role=host.get("role","desktop"), instance=host.get("instance"),
+                                     stop=host.get("dispatchStop") == 1)
         body["host"] = host
         args = [sys._base_executable, "-I", __file__]
     else:

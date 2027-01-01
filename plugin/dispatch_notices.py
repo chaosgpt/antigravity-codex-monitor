@@ -496,6 +496,8 @@ def codex_peer(job):
         return
     token = secrets.token_hex(32)
     stopped = threading.Event()
+    reads = {}
+    read_lock = threading.Lock()
 
     class LoopbackServer(ThreadingHTTPServer):
         def server_bind(self):
@@ -537,6 +539,11 @@ def codex_peer(job):
                 self.send_error(400)
                 return
             if "id" not in req:
+                if method=="notifications/cancelled" and type(params.get("requestId")) in (str,int):
+                    with read_lock:
+                        flag=reads.get(params["requestId"])
+                        if flag:
+                            flag.set()
                 self.send_response(202)
                 self.end_headers()
                 return
@@ -545,7 +552,19 @@ def codex_peer(job):
                 response["result"] = dict(protocolVersion=params.get("protocolVersion", "2025-03-26"),
                     capabilities={"tools": {}}, serverInfo={"name": "monitor_peer", "version": "1"})
             elif method == "tools/list":
-                response["result"] = {"tools": [TOOL]}
+                import session_peers
+                response["result"] = {"tools": [TOOL,session_peers.TOOL]}
+            elif method=="tools/call" and params.get("name")=="read_session":
+                import session_peers
+                flag=threading.Event()
+                with read_lock:
+                    reads[req["id"]]=flag
+                try:
+                    response["result"]=session_peers.codex(job,params.get("arguments",{}),
+                                                           lambda:stopped.is_set() or flag.is_set())
+                finally:
+                    with read_lock:
+                        reads.pop(req["id"],None)
             elif method == "tools/call" and params.get("name") == TOOL["name"]:
                 result = ({"state": "blocked", "reason": "inactive_source"} if stopped.is_set()
                           else send(job["id"], job["attempt_id"], "mcp/" + str(req["id"]), params.get("arguments")))
@@ -557,7 +576,7 @@ def codex_peer(job):
                 response["result"] = {"resources" if method == "resources/list" else "resourceTemplates": []}
             else:
                 response["error"] = {"code": -32601, "message": "Method not found"}
-            raw = json.dumps(response).encode()
+            raw = json.dumps(response,ensure_ascii=False,separators=(",",":")).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))

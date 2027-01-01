@@ -1,4 +1,5 @@
-import { attachAutomation } from './dsh-automation.mjs';
+import { controlFor, trackTree } from './dsh-stop.mjs';
+import { attachAutomation, reconcileInbox } from './dsh-automation.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -433,13 +434,16 @@ const occupied = agent => agent.status !== 'idle' || agent.inbox?.nextTurn?.leng
 
 // Wait before changing the working directory, tools, permission or model. This
 // never retries a native submit, switches transport or cancels the active turn.
-export async function awaitResumeSlot(agent, signal, timeoutMs = 30000) {
+export async function awaitResumeSlot(agent, signal, timeoutMs = 120000) {
   const deadline = performance.now() + timeoutMs;
   for (let backoff = 80; ; backoff = Math.min(500, backoff * 2)) {
     signal.throwIfAborted();
-    if (busy.has(agent.session.id) || releasing.has(agent)) throw Error('Session busy');
+    if (busy.has(agent.session.id)) throw Error('Session busy: another Monitor request owns this session. No prompt submitted.');
+    if (releasing.has(agent)) throw Error('Session busy: SDK releasing this session. No prompt submitted.');
     const left = deadline - performance.now();
-    if (left <= 0) throw Error('Session busy: timed out waiting for idle. No prompt submitted.');
+    if (left <= 0) throw Error(agent.status==='idle' && agent.inbox?.nextTurn?.length ?
+      'Session busy: timed out waiting for idle. Pending inbox messages preserved. No prompt submitted.' :
+      'Session busy: timed out waiting for idle. No prompt submitted.');
     if (!occupied(agent)) return;
     await delay(Math.min(left, backoff), undefined, {signal});
   }
@@ -456,15 +460,26 @@ export async function runNative(ctx, r, send, signal) {
     if (busy.has(r.session)) throw Error('Session busy');
   }
   signal.throwIfAborted();
+  const control = controlFor(r);
   const agent = await activate(ctx, r);
+  if (control) control.sid = agent.session.id;
   const session = agent.session,
     id = session.id;
   if (!valid.test(id) || (r.session && r.session !== id) || session.header.origin === 'subagent')
     throw Error('DSH session identity mismatch');
   // Imported sessions wait too. Keep monitorResume reserved for workspace and preset permissions.
   if (r.session && r.action === 'run' && !r.goal && occupied(agent)) {
-    send({ type: 'status', status: 'waiting_for_idle', sessionId: id, request: r.request });
-    await awaitResumeSlot(agent, signal);
+    if (agent.status==='idle') {
+      signal.throwIfAborted();
+      await reconcileInbox(ctx,agent);
+    }
+    const queued = agent.status === 'idle' && !!agent.inbox?.nextTurn?.length;
+    const budget = Math.min(120000, (r.ticketExpires || Infinity) - Date.now() - 10000);
+    if (budget <= 0) throw Error('Expired route ticket. No prompt submitted.');
+    const wait = queued ? Math.min(1500,budget) : budget;
+    send({ type: 'status', status: 'waiting_for_idle', sessionId: id, request: r.request,
+      ...(r.attempt && r.dispatch ? {reason:queued?'inbox':'running',waitMs:wait} : {}) });
+    await awaitResumeSlot(agent, signal, wait);
     await assertSettled(id);
     const saved = await binding(id);
     if (saved) await validate(saved, r.checkoutSwitch && saved.dir !== expected.dir ?
@@ -480,8 +495,14 @@ export async function runNative(ctx, r, send, signal) {
   let undoCheckout, restoreReadOnly = false;
   let own = false,
     ended = false;
+  let tree;
+  function begin() {
+    tree = trackTree(ctx,agent);
+    if (control) Object.assign(control,{tree,submitted:true,state:'running'});
+    own = true;
+  }
   const cancel = () => {
-    if (own && !ended) agent.cancel({ kind: 'user' }, { keepInbox: true });
+    if (own && !control?.result) tree?.cancel();
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -614,13 +635,14 @@ export async function runNative(ctx, r, send, signal) {
       seq: session.seq,
     });
     if (r.goal) {
-      own = true;
+      begin();
       await driveGoal(ctx, agent, r.goal, r.prompt.replace(/^\/goal\s+/, ''), (type, data) =>
         send({ type, ...data, seq: session.seq }),
       );
       usage(ctx, session, send);
       return;
     }
+    const inspections = new Set();
     let reply = '',
       reason,
       endSeq,
@@ -665,6 +687,10 @@ export async function runNative(ctx, r, send, signal) {
             } catch {
               input = {};
             }
+          if (data.name==='read_session'||(data.name==='run_code' && /read_session/.test(input?.code||''))) {
+            inspections.add(data.callId);
+            input={redacted:true};
+          }
           if (data.name==='notify_commander'||data.name==='notify_dispatch'||(data.name==='run_code' && /notify_(commander|dispatch)/.test(input?.code||'')))
             input = {redacted:true};
           send({ type: 'tool_call', callId: data.callId, tool: data.name, input:data.name==='notify_commander'?{}:input });
@@ -674,7 +700,7 @@ export async function runNative(ctx, r, send, signal) {
             type: 'tool_result',
             callId: data.message.toolCallId,
             status: data.message.isError ? 'error' : 'completed',
-            result: text(data.message).slice(0, 32768),
+            result: inspections.delete(data.message.toolCallId) ? '[session query]' : text(data.message).slice(0, 32768),
           });
         if (type === 'turn/end') {
           endSeq = seq + 1;
@@ -703,7 +729,7 @@ export async function runNative(ctx, r, send, signal) {
     signal.throwIfAborted();
     if (occupied(agent)) throw Error('Session busy');
     const content = [{ type: 'text', text: r.prompt }];
-    own = true;
+    begin();
     const controller = ctx.get('sessionController')?.monitorSdk ? null : ctx.get('sessionController');
     if (controller)
       await controller.prompt({ sessionId: id, requestId: r.request, content, mode: 'queue' }, signal);
@@ -713,10 +739,12 @@ export async function runNative(ctx, r, send, signal) {
     // A parent's first idle boundary can precede the child's queued input.
     // Keep this attempt's private projection and prompt receipts alive until
     // the host confirms all progressing work, without waking parked children.
-    if (spawned && !signal.aborted && !r.noSubagents) {
+    if ((spawned || tree.pending()) && !signal.aborted && !r.noSubagents) {
       const subagents = ctx.get('subagents');
       while (!signal.aborted && await subagents?.waitForTreeWork?.(agent)) await agent.whenIdle();
     }
+    if (signal.aborted && tree.stopping) signal.throwIfAborted();
+    if (control && accepted && reason?.kind==='completed' && !tree.pending()) control.result='completed';
     const rejected =
       !accepted &&
       switchRejected &&
@@ -747,7 +775,16 @@ export async function runNative(ctx, r, send, signal) {
     throw error;
   } finally {
     signal.removeEventListener('abort', cancel);
-    for (const stop of stops) await stop();
-    busy.delete(id);
+    try {
+      if (tree?.stopping) {
+        const confirmed = await tree.settle();
+        await ctx.get('sessions').flush(session);
+        if (control) control.result = confirmed ? 'aborted' : 'unknown';
+      }
+    } finally {
+      tree?.close();
+      try { for (const stop of stops) await stop(); }
+      finally { busy.delete(id); }
+    }
   }
 }

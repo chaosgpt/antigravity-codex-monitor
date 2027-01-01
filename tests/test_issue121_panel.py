@@ -316,6 +316,7 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
     reads.push(args);
     return reply(data.id,{...state,sessions:args.all_history?state.sessions:state.sessions.filter(s=>s.conversation_id==='chat')});
   }
+  if(name==='control_dsh_watch')return reply(data.id,{recipients:[],confirmed:true});
   if(name==='continue_monitor_dispatch'){
     const args=data.params.arguments;
     writes.push(args);
@@ -343,11 +344,15 @@ async function run(){
   const change=(el,value,event='change')=>{
     el.value=value;el.dispatchEvent(new frame.contentWindow.Event(event,{bubbles:true}));
   };
-  function send(choice){
+  async function send(choice){
     const form=[...doc().querySelectorAll('.reply-compose')].at(-1);
     form.closest('details').open=true;
     change(form.querySelector('textarea'),'hello '+choice,'input');
-    change(form.querySelector('[data-ownership]'),choice);
+    change(form.querySelector('[data-recipient-mode]'),choice==='switch'?'other':'parent');
+    if(choice==='switch'){
+      await until(()=>form.querySelector('[data-reply-chat] option[value=chat]'),'sender available');
+      change(form.querySelector('[data-reply-chat]'),'chat');
+    }
     check(!form.querySelector('[type=submit]').disabled,'action disabled '+choice);
     form.querySelector('[type=submit]').click();
   }
@@ -369,16 +374,17 @@ async function run(){
     change(q('#compact-scope'),'all');
     await until(()=>q('.task-option[data-sid="foreign"]'),'foreign '+key);
     q('.task-option[data-sid="foreign"]').click();
-    await until(()=>reads.at(-1)?.browse_owner==='B'&&q('.reply-compose [data-ownership]'),'browse '+key);
+    await until(()=>reads.at(-1)?.browse_owner==='B'&&q('.reply-compose [data-recipient-mode]'),'browse '+key);
     await wait(70);
-    send('switch');
+    check(q('.reply-actions small').textContent.includes('Other')&&!q('.reply-actions small').textContent.includes('Home'),'foreign parent '+key);
+    await send('switch');
     await until(()=>writes.length===1&&q('#chat-feed').textContent.includes('owner changed'),'reject '+key);
     check(q('#single-heading').textContent.includes(lang==='en'?'Other':'其他'),'premature change '+key);
-    send('keep');
+    await send('keep');
     await until(()=>q('#chat-feed').textContent.includes('reply keep'),'kept '+key);
     check(reads.at(-1).browse_owner==='B'&&writes.at(-1).conversation_id==='chat','keep origin '+key);
     await wait(70);
-    send('switch');
+    await send('switch');
     await until(()=>q('#chat-feed').textContent.includes('reply switch'),'switched '+key);
     check(q('#mt-heading').textContent.includes(lang==='en'?'Chat tasks':'本对话')&&q('#compact-scope').value==='current','home '+key);
     check(writes.at(-1).parent_dispatch_id===writes[1].dispatch_id&&writes.at(-1).conversation_id==='chat','parent '+key);

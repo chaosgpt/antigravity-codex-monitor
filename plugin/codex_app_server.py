@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import socket
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -121,6 +122,8 @@ class Turn:
         self.entry, self.path, self.cancel = entry, path, cancel
         self.seq = 0
         self.thread = self.turn = None
+        self.auto_read = os.environ.get(routing.AUTO_READ_ENV) == "1"
+        self.read_revision = None
         self.pending = {}  # Monitor question id -> (typed RPC id, native method, questions)
         self.steers = {}   # outbound request id -> claimed reply
         self.live_steers = {}  # outbound request id -> claimed dispatch_steer
@@ -351,6 +354,18 @@ class Turn:
         self.live_steers[n] = steer
 
     def handle(self, msg):
+        if msg.get("method") == "thread/readState/changed" and "id" not in msg:
+            # This notification precedes turn/completed. Only its original revision
+            # can acknowledge our result without also clearing a later one.
+            params = msg.get("params")
+            if (self.auto_read and isinstance(params, dict) and params.get("threadId") == self.thread
+                    and self.turn and not self.end and self.read_revision is None):
+                state = params.get("readState")
+                if isinstance(state, dict) and state.get("firstUnread") == {"type": "turn", "turnId": self.turn}:
+                    revision = state.get("revision")
+                    if isinstance(revision, str) and revision.strip():
+                        self.read_revision = revision
+            return
         self.children.observe(msg)
         if "method" not in msg:
             steer = self.live_steers.pop(msg.get("id"), None)
@@ -454,16 +469,28 @@ class Turn:
             self.finish_deadline = time.monotonic() + 3
             routing.close_open_questions_for_attempt(self.job["id"], self.job["attempt_id"], keep_text_for_continue=True)
 
+    def mark_read(self):
+        if not self.read_revision or self.end != "completed" or self.stop_deadline:
+            return
+        try:
+            if not self.cancelled():
+                self.startup("thread/readState/update", dict(threadId=self.thread,
+                    expectedRevision=self.read_revision, operation={"type": "read"}), timeout=.75)
+        except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+            # Optional sidebar work. Never retry a conflict with a newer revision.
+            return
+
     def execute(self):
         job = self.job
         init = dict(clientInfo=dict(name="dispatch_monitor", version="1"),
-                    capabilities=dict(experimentalApi=not bool(job["resume"])))
+                    capabilities=dict(experimentalApi=self.auto_read or not job["resume"]))
         try:
             self.startup("initialize", init)
         except ValueError:
             if not init["capabilities"]["experimentalApi"]:
                 raise
             init["capabilities"]["experimentalApi"] = False
+            self.auto_read = False
             self.startup("initialize", init)
         self.send(dict(method="initialized"))
         model = self.worker.launch_model(job)
@@ -508,6 +535,7 @@ class Turn:
                 raise
             if msg:
                 self.handle(msg)
+        self.mark_read()
         return self.end or "aborted"
 
 

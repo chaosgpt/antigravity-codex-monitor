@@ -67,6 +67,24 @@ class LocalProfile(unittest.TestCase):
                 (dispatch, json.dumps(dict(kind="command", output="long output " * 1500, cmd="test"))),
             )
 
+    def test_export_distinguishes_host_from_a_dispatch_with_the_same_name(self):
+        self.insert("Antigravity")
+        result = session_export.export("room")
+        self.assertFalse(result["host_included"])
+        self.assertEqual(result["missing"], ["Antigravity"])
+        for owner in ("room", "host-only"):
+            host = self.home / ".gemini/antigravity/brain" / owner / ".system_generated/logs"
+            host.mkdir(parents=True)
+            (host / "transcript_full.jsonl").write_text(json.dumps(dict(type="USER_INPUT", content="HOST")), encoding="utf8")
+        result = session_export.export("room", raw=True)
+        self.assertTrue(result["host_included"])
+        self.assertEqual(result["missing"], ["Antigravity"])
+        result = session_export.export("host-only")
+        self.assertTrue(result["host_included"])
+        self.assertEqual(result["count"], 0)
+        with ZipFile(result["path"]) as z:
+            self.assertIn("Antigravity.md", z.namelist())
+
     def test_export_uses_unclipped_events_and_scoped_turns(self):
         self.insert("alpha")
         self.insert("beta", start=20, parent="alpha")
@@ -124,6 +142,80 @@ class LocalProfile(unittest.TestCase):
             session_export.export("room", "foreign")
         with self.assertRaises(ValueError):
             session_export.export("../bad")
+
+    def test_export_folder_references_are_scoped_to_selection_and_result(self):
+        self.insert("alpha")
+        self.insert("beta", start=20, parent="alpha")
+        self.insert("foreign", owner="other")
+        request = session_export.panel_request
+        chosen = self.home / "导出 ZIP & notes"
+        chosen.mkdir()
+        default = self.home / "Downloads" / "Antigravity Monitor"
+        scope = dict(owner="room", dispatch="beta", expected_session_id="session-test")
+        with patch.object(session_export, "_choose_folder", side_effect=[chosen, None]) as picker:
+            pick = request(**scope, action="pick_folder")
+            token = pick["folder_token"]
+            self.assertEqual(pick["path"], str(chosen))
+            self.assertEqual(request(**scope, action="pick_folder", folder_token=token), {"cancelled": True})
+            picker.assert_called_with(chosen)
+        self.assertFalse(default.exists())
+        with self.assertRaises(ValueError):
+            request("room", folder_token=token)
+        with self.assertRaises(ValueError):
+            request("other", "beta", expected_session_id="session-test", folder_token=token)
+        with self.assertRaises(ValueError):
+            request(**scope, folder_token=str(chosen))
+        with patch.object(session_export, "_open_folder") as opened:
+            with self.assertRaises(ValueError):
+                request(**scope, action="open_folder", folder_token=token)
+            data = request(**scope, raw=True, folder_token=token)
+            self.assertEqual(Path(data["path"]).parent, chosen)
+            with ZipFile(data["path"]) as z:
+                self.assertIsNone(z.testzip())
+                manifest = json.loads(z.read("manifest.json"))
+                self.assertEqual([j["dispatch_id"] for j in manifest["dispatches"]], ["alpha", "beta"])
+                self.assertEqual(manifest["missing"], ["alpha", "beta"])
+            result = data["folder_token"]
+            with self.assertRaises(ValueError):
+                request(**scope, folder_token=result)
+            with self.assertRaises(ValueError):
+                request("other", action="open_folder", folder_token=result)
+            full = request("room")
+            # On macOS the temporary HOME can use /var while self.home resolves to /private/var.
+            self.assertTrue(Path(full["path"]).parent.samefile(default))
+            opened.assert_not_called()
+            request(**scope, action="open_folder", folder_token=result)
+            opened.assert_called_once_with(chosen)
+            request("room", action="open_folder", folder_token=full["folder_token"])
+            opened.assert_called_with(default)
+            chosen.rename(self.home / "renamed")
+            with self.assertRaises(ValueError):
+                request(**scope, folder_token=token)
+            with self.assertRaises(ValueError):
+                request(**scope, action="open_folder", folder_token=result)
+            self.assertFalse(chosen.exists())
+
+    def test_export_picker_failure_and_zip_retry(self):
+        self.insert("only")
+        request = session_export.panel_request
+        with patch.object(session_export.subprocess, "run", side_effect=OSError):
+            with self.assertRaises(ValueError):
+                request("room", action="pick_folder")
+        with patch.object(session_export, "_choose_folder", return_value=self.cwd):
+            token = request("room", action="pick_folder")["folder_token"]
+        with patch.object(session_export, "_host", side_effect=OSError):
+            with self.assertRaises(OSError):
+                request("room", folder_token=token)
+        self.assertFalse(list(self.cwd.iterdir()))
+        saved = request("room", folder_token=token)
+        self.assertEqual(Path(saved["path"]).parent, self.cwd)
+        with ZipFile(saved["path"]) as z:
+            self.assertEqual(len(json.loads(z.read("manifest.json"))["dispatches"]), 1)
+        with patch.object(session_export, "_open_folder") as opened:
+            with patch.object(session_export.time, "monotonic", return_value=time.monotonic()+3700):
+                with self.assertRaises(ValueError):
+                    request("room", action="open_folder", folder_token=saved["folder_token"])
+            opened.assert_not_called()
 
     def test_pending_dispatch_has_no_native_session(self):
         with routing.connection(True) as db:

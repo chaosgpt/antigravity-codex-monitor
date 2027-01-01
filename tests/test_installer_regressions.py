@@ -134,13 +134,14 @@ class InstallerRegressions(unittest.TestCase):
             self.assertEqual(saved["mcpServers"]["extra"], unrelated)
             entry = saved["mcpServers"][name]
             self.assertEqual(set(entry["tools"]), {
-                "open_codex_monitor", "continue_monitor_dispatch", "get_dispatch_status",
+                "open_codex_monitor", "open_codex_monitor_batch", "continue_monitor_dispatch", "get_dispatch_status",
                 "set_monitor_executor", "reply_to_monitor_question", "steer_monitor_dispatch",
                 "cancel_monitor_dispatch", "notify_conversation",
                 "list_codex_models", "list_dsh_models", "list_dsh_workspaces", "manage_dsh_workspace",
-                "list_codex_sessions", "list_dsh_sessions", "read_dsh_session", "respond_to_dsh_delegation",
+                "list_codex_sessions", "list_dsh_sessions", "read_session", "respond_to_dsh_delegation",
             })
-            self.assertTrue(all(c == {"eager": True} for c in entry["tools"].values()))
+            self.assertEqual({n for n, c in entry["tools"].items() if c["eager"]},
+                             {"open_codex_monitor", "continue_monitor_dispatch"})
             self.assertEqual(entry["env"], original["env"])
             self.assertEqual(entry["timeout"], 82)
             self.assertEqual(entry["args"], original["args"])
@@ -160,7 +161,7 @@ class InstallerRegressions(unittest.TestCase):
         install.configure_direct_tools(entry)
         install.configure_direct_tools(entry)
         self.assertEqual(entry["tools"]["open_codex_monitor"], {"eager": False})
-        self.assertEqual(entry["tools"]["get_dispatch_status"], {"background": "off", "eager": True})
+        self.assertEqual(entry["tools"]["get_dispatch_status"], {"background": "off", "eager": False})
         self.assertEqual(entry["tools"]["some_other_tool"], {"eager": False})
         self.assertNotIn("approve_dsh_action", entry["tools"])
 

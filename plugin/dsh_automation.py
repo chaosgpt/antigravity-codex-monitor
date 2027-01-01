@@ -109,7 +109,7 @@ def _check_cutover(folder):
         import event_followup
         with routing.connection(timeout=.15) as primary:
             if event_followup.listener_ready(primary):
-                status=json.loads(record.read_bytes())
+                status=event_followup.read_listener_record()
                 if status.get('dsh_alerts')!=2:
                     raise LegacyWriterActive('Reload the Monitor sidecar before upgrading notifications.')
 
@@ -139,7 +139,21 @@ def ledger(write=False, *, reserve=False):
                 _check_cutover(folder)
             # scheduler_hosts also signals readiness to the native bridge.
             # Publish it atomically with the new inbox, even after a crash.
-            db.executescript('BEGIN IMMEDIATE;\n'+SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            schema = db.execute("PRAGMA schema_version").fetchone()[0]
+            installed = (db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone()
+                         and db.execute("SELECT 1 FROM metadata WHERE key='dispatch_schema' AND value=?",
+                                        (f"1/{schema}",)).fetchone())
+            if not installed:
+                # executescript would commit first and release the writer lock.
+                statement = ""
+                for line in SCHEMA.splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        db.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    raise ValueError("Incomplete DSH automation schema.")
             db.execute("INSERT OR IGNORE INTO metadata VALUES('instance',?)", (profile(),))
             db.execute("INSERT OR IGNORE INTO metadata VALUES('home',?)", (str(folder.parent),))
         elif not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
@@ -156,6 +170,9 @@ def ledger(write=False, *, reserve=False):
             return
         if write:
             dsh_notices.install(db)
+            if not installed:
+                schema = db.execute("PRAGMA schema_version").fetchone()[0]
+                db.execute("INSERT OR REPLACE INTO metadata VALUES('dispatch_schema',?)", (f"1/{schema}",))
         yield db
         db.commit()
     finally:
@@ -637,8 +654,12 @@ def prepare(job, body, desktop):
                     (owner,job['id'],attempt,body['request'],token)).rowcount):
                 # A retry or replacement attempt cannot inherit a one-turn grant.
                 mode,scope='off','inherit'
+        lifetime = 180000 if sid and host.get('resumeWait') == 120 else 120000
+        expires = routing.now_ms() + lifetime
+        if sid and host.get('resumeWait') == 120:
+            body['ticketExpires'] = expires
         db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode,
+                   (token,body['request'],sid,owner,role,expires,mode,
                     scope,approved['stamp'] if approved else '',profile(),host['instance']))
     body['automationToken']=token
     return host
@@ -653,12 +674,13 @@ def owners():
             WHERE state='sending' OR (state='queued' AND retry<=?) OR problem='legacy_confirmation'""",(routing.now_ms(),))]
 
 
-def panel(owner):
+def panel(owner, *, schedules_only=False):
     import dsh_upgrade
     migrations=dsh_upgrade.panel(owner)
     with ledger() as db:
         result=dict(policy=policy(db,owner),sessions=[],notices=[],migrations=migrations)
-        result["messaging"]=dsh_notices.preferences(db,owner)
+        if not schedules_only:
+            result["messaging"]=dsh_notices.preferences(db,owner)
         if not db:
             return result
         hosts={'desktop':dsh_native.descriptor(),'sdk':sdk_descriptor()}
@@ -686,10 +708,26 @@ def panel(owner):
                     plan['history']=[dict(r) for r in db.execute('SELECT host,native,state,modified FROM replicas '
                         'WHERE plan=? ORDER BY rowid DESC LIMIT 12',(plan['id'],))]
             host=hosts[s['host']]
+            if host and host.get("scheduleControl")==1 and any(p["execution"]=="running" for p in plans):
+                import dsh_context
+                snapshot=dsh_context.live(owner,sid)
+                control=snapshot.get("scheduleControl") or {}
+                tail=(snapshot.get("turns") or [{}])[-1]
+                running=[p for p in plans if p.get("kind")=="this_session" and p["execution"]=="running"]
+                if (control.get("instance")==host.get("instance") and control.get("key")
+                        and not snapshot.get("sync_issue") and tail.get("status")=="running"
+                        and dsh_context.schedule_only(tail)):
+                    if tail.get("plan_count")==1 and len(running)==1:
+                        running[0]["turn_key"]=control["key"]
+                    elif len(running)>1 or (tail.get("plan_count") or 0)>1:
+                        for plan in running:
+                            plan["shared_run"]=True
             pending=[r[0] for r in db.execute('SELECT key FROM creations WHERE sid=? AND task IS NULL',(sid,))]
             result['sessions'].append(dict(sid=sid,host=s['host'],preset=s['preset'],tools=s['tools'],
                 issue=s['issue'],online=bool(host and host.get('automation')==2),plans=plans,
                 policy=policy(db,owner,sid),pending=pending,handoff=handoff,environment=environment))
+        if schedules_only:
+            return result
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
             for sid, in db.execute("""SELECT g.sid FROM goal_bindings g WHERE g.owner=?
                     AND NOT EXISTS(SELECT 1 FROM sessions WHERE sid=g.sid)""",(owner,)):
@@ -710,7 +748,58 @@ def panel(owner):
         return result
 
 
-def control(owner,data):
+_web_pending = set()
+_web_lock = threading.Lock()
+
+
+def web_schedules(owner, data):
+    """Expose only schedule actions. Never forward an arbitrary inspection command."""
+    action = data.get("operation") if isinstance(data, dict) else None
+    plan = {"sid", "id", "modified"}
+    fields = {
+        "inspect": set(), "review": {"sid", "key"},
+        "pause": plan, "resume": plan, "delete": plan,
+        "update": plan | {"prompt", "rule"}, "pause_and_stop": plan | {"turn_key"},
+        "report": plan | {"revision", "enabled", "stamp"},
+        "edit_draft": {"id", "revision", "minutes", "review", "keep"},
+        "convert": {"id", "revision"},
+    }
+    if not isinstance(action, str) or action not in fields:
+        raise ValueError("Unknown schedule action.")
+    expected = fields[action] | {"operation"}
+    if action == "update" and "target" in data:
+        expected.add("target")
+    if set(data) != expected:
+        raise ValueError("Invalid schedule parameters.")
+    for key, value in data.items():
+        if key in ("revision", "minutes"):
+            valid = type(value) is int and 0 <= value < 2**63
+        elif key == "enabled":
+            valid = isinstance(value, bool)
+        elif key == "keep":
+            valid = isinstance(value, list) and all(type(i) is int for i in value)
+        else:
+            valid = (isinstance(value, str) and (key == "review" or value.strip())
+                     and "\0" not in value and len(value) <= (8000 if key in ("prompt", "rule") else 512))
+            if valid:
+                value.encode("utf-8")
+        if not valid:
+            raise ValueError("Invalid schedule parameter: " + key)
+    if action == "inspect":
+        return control(owner, data, schedules_only=True)
+    # A second tab must not open another local confirmation for the same chat.
+    with _web_lock:
+        if owner in _web_pending:
+            raise ValueError("A schedule change is pending. Refresh after confirmation.")
+        _web_pending.add(owner)
+    try:
+        return control(owner, data, schedules_only=True)
+    finally:
+        with _web_lock:
+            _web_pending.discard(owner)
+
+
+def control(owner,data,*,schedules_only=False):
     import dsh_receipts
     import event_followup
     routing.identity(owner)
@@ -718,27 +807,52 @@ def control(owner,data):
         raise ValueError('Open the original App conversation.')
     action=data.get('operation')
     if action=='inspect':
-        return panel(owner)
+        return panel(owner, schedules_only=schedules_only)
     sid=data.get('sid','')
+    if action == "pause_and_stop":
+        import dsh_context
+        with routing.connection() as main:
+            head=main and routing.native_session_head(main,"dsh",sid)
+        if not head or head["conversation"]!=owner:
+            raise ValueError("Refresh the latest owned dispatch.")
+        did=head["id"]
+        snapshot=dsh_context.schedule_control(owner,did)
+        run=snapshot.get("run") or {}
+        task=data.get("id")
+        plan=next((p for p in snapshot["plans"] if p["id"]==task),None)
+        if (not plan or plan.get("status")!="active" or plan["modified"]!=data.get("modified") or not run.get("key")
+                or run.get("key")!=data.get("turn_key") or run.get("plans")!=[task]):
+            raise ValueError("Refresh the current turn. For shared turns, pause the selected plan only.")
+        remaining=sum(p['id']!=task and p.get('status')=='active' for p in snapshot['plans'])
+        dsh_receipts.confirm(
+            f"暂停计划并中止当前轮次 / Pause schedule and stop current run\n{owner}\n{sid}\n{task}\n"
+            f"本轮仅执行此计划。其余 {remaining} 个已启用的同会话计划不受影响。\n"
+            "可恢复后续计划，已中止的轮次不会重跑。\n"
+            f"Only this schedule is running in this turn. Other active same-session schedules unaffected: {remaining}.\n"
+            f"Resuming restores future runs without replaying this turn.\n{plan['title']}")
+        result=dsh_context.schedule_control(owner,did,action,ids=[task],revision=snapshot["control_revision"],
+                                           operation=secrets.token_hex(16))
+        if result.get("state")!="applied":
+            raise ValueError("Check the schedule and current turn separately. The stop was not fully confirmed.")
+        return panel(owner, schedules_only=schedules_only)
     if action in ('convert','edit_draft'):
         import dsh_upgrade
         if action=='edit_draft':
             dsh_upgrade.edit_draft(owner,data)
         else:
             dsh_upgrade.convert(owner,data)
-        return panel(owner)
+        return panel(owner, schedules_only=schedules_only)
     if action == 'messaging':
         dsh_notices.configure(owner,data)
-        return panel(owner)
+        return panel(owner, schedules_only=schedules_only)
     if action == 'report':
         task = data.get('id')
         enabled = data.get('enabled')
         if not isinstance(enabled,bool) or not isinstance(task,str):
             raise ValueError('Invalid schedule notification choice.')
-        dsh_receipts.confirm(f"{owner}\n{sid}\n{task}\n" + (
-            '仅此计划触发时允许报告 / Allow reports only when this schedule fires' if enabled else
-            '撤销此计划的报告许可 / Revoke schedule reports'))
-        with ledger(True) as db:
+        def report_version(db):
+            if not db:
+                raise ValueError('Refresh the plan and its notification policy.')
             p = policy(db,owner,sid)
             row = db.execute("""SELECT p.modified,coalesce(r.revision,0) FROM plans p JOIN sessions s USING(sid)
                  LEFT JOIN plan_reports r ON r.plan=p.id LEFT JOIN plan_targets t ON t.id=p.id
@@ -749,6 +863,16 @@ def control(owner,data):
             if (not row or row[0]!=data.get('modified') or row[1]!=data.get('revision')
                     or data.get('stamp')!=p['stamp'] or enabled and 'deny' in p['choices']):
                 raise ValueError('Refresh the plan and its notification policy.')
+            return p, row[1]
+
+        if schedules_only:
+            with ledger() as db:
+                report_version(db)
+        dsh_receipts.confirm(f"{owner}\n{sid}\n{task}\n" + (
+            '仅此计划触发时允许报告 / Allow reports only when this schedule fires' if enabled else
+            '撤销此计划的报告许可 / Revoke schedule reports'))
+        with ledger(True) as db:
+            p, revision = report_version(db)
             # A new owner may enable reports without withdrawing the old owner's
             # already queued alerts. Preserve only verified, pre-handover IDs.
             if enabled:
@@ -762,8 +886,8 @@ def control(owner,data):
             db.execute("""INSERT INTO plan_reports VALUES(?,?,?,?,?,?)
                        ON CONFLICT(plan) DO UPDATE SET sid=excluded.sid,owner=excluded.owner,
                        stamp=excluded.stamp,enabled=excluded.enabled,revision=excluded.revision""",
-                       (task,sid,owner,p['stamp'],int(enabled),row[1]+1))
-        return panel(owner)
+                       (task,sid,owner,p['stamp'],int(enabled),revision+1))
+        return panel(owner, schedules_only=schedules_only)
     if action=='notice_page':
         return dsh_notices.page(owner,data.get('id'),data.get('page'))
     if action=='policy':
@@ -790,7 +914,7 @@ def control(owner,data):
                 (owner,sid,key)).fetchone()
         if not row:
             raise ValueError('Refresh schedule review.')
-        host=dsh_native.descriptor() if row['host']=='desktop' else resident()
+        host=dsh_native.descriptor() if row['host']=='desktop' else (sdk_descriptor() if schedules_only else resident())
         if not host or host.get('automation')!=2:
             raise ValueError('Reconnect the original scheduler.')
         def review(**extra):
@@ -809,7 +933,9 @@ def control(owner,data):
         with ledger() as db:
             row=db and db.execute("""SELECT p.* FROM plans p JOIN sessions s USING(sid)
               WHERE p.sid=? AND s.owner=? AND p.id=?""",(sid,owner,data.get('id'))).fetchone()
-        if not row or row['modified']!=data.get('modified'):
+        if (not row or row['status']=='deleted' or row['modified']!=data.get('modified')
+                or schedules_only and (action=='pause' and row['status']!='active'
+                                       or action=='resume' and row['status'] not in ('paused','inactive'))):
             raise ValueError('Refresh schedules.')
         args=dict(action='automationEdit', owner=owner, sid=sid, task=row['id'], operation=action, modified=row['modified'])
         if action=='update':
@@ -825,7 +951,7 @@ def control(owner,data):
                     args[k]=v
         dsh_receipts.confirm(f"DSH 定时 / Schedule · {action}\n{owner}\n{sid}\n{row['id']}\n"
                           f"{args.get('target','')}\n{args.get('rule',row['rule'])}\n{args.get('prompt',row['prompt'])}")
-        host=dsh_native.descriptor() if row['host']=='desktop' else resident()
+        host=dsh_native.descriptor() if row['host']=='desktop' else (sdk_descriptor() if schedules_only else resident())
         if not host or host.get('automation')!=2:
             raise ValueError('Original scheduler offline.')
         result=list(dsh_native.desktop_rows(dict(args,host=host),timeout=12))
@@ -833,7 +959,7 @@ def control(owner,data):
             raise ValueError('Schedule changed or unavailable. Refresh before retrying.')
     else:
         raise ValueError('Unknown automation action.')
-    return panel(owner)
+    return panel(owner, schedules_only=schedules_only)
 
 
 def _chat_evidence(owner):
@@ -980,6 +1106,11 @@ def tick():
         threading.Thread(target=recover,daemon=True).start()
 
 
+def pending_controls(db):
+    return [row[0] for row in db.execute("""SELECT DISTINCT json_extract(value,'$.sid') FROM metadata
+        WHERE key LIKE 'stop-op/%' AND json_extract(value,'$.result.state')='pending'""")]
+
+
 def rollback_status():
     """A read-only inventory. Do not include task prompts, notification bodies or keys."""
     import dsh_approvals
@@ -998,7 +1129,7 @@ def rollback_status():
             ('attachments','notice_payloads','DISTINCT id',"id IN (SELECT id FROM notices WHERE state IN ('queued','sending','addressed','routing','uncertain'))"),
         ):
             inventory[name]=[dict(r) for r in db.execute(f"SELECT {fields} FROM {table} WHERE {where}")] if table in existing else []
-        return dict(**inventory,approvals=approvals,plans=[dict(r) for r in db.execute("""SELECT id,sid,host,status,modified,due FROM plans
+        return dict(**inventory,controls=pending_controls(db),approvals=approvals,plans=[dict(r) for r in db.execute("""SELECT id,sid,host,status,modified,due FROM plans
             WHERE status NOT IN ('deleted','ended')""")],
             pending=db.execute("SELECT count(*) FROM notices WHERE state IN ('queued','sending','addressed','routing')").fetchone()[0],
             unconfirmed=db.execute("SELECT count(*) FROM creations WHERE task IS NULL").fetchone()[0],
@@ -1010,9 +1141,11 @@ def prepare_rollback():
     import updates
     if updates.active_jobs():
         raise ValueError('Wait for dispatches and pause existing watches first.')
+    before=rollback_status()
+    if before.get('controls'):
+        raise ValueError('Reconcile pending schedule controls before rollback: '+', '.join(before['controls']))
     import dsh_approvals
     dsh_approvals.revoke_profile()
-    before=rollback_status()
     if before.get('handoffs') or before.get('replicas') or before.get('occurrences') or before['pending'] or before['unconfirmed']:
         raise ValueError('Resolve pending transfers, executions and deliveries before rollback.')
     for task in before['plans']:
@@ -1026,7 +1159,7 @@ def prepare_rollback():
         if not rows or not rows[-1].get('ok'):
             raise ValueError('Confirm schedule state before rollback: '+task['id'])
     with ledger(True) as db:
-        if (db.execute("SELECT 1 FROM plans WHERE status NOT IN ('deleted','ended','paused')").fetchone()
+        if (pending_controls(db) or db.execute("SELECT 1 FROM plans WHERE status NOT IN ('deleted','ended','paused')").fetchone()
                 or db.execute("SELECT 1 FROM creations WHERE task IS NULL").fetchone()
                 or db.execute("SELECT 1 FROM runs WHERE state IN ('running','uncertain')").fetchone()
                 or db.execute("SELECT 1 FROM handoffs WHERE phase='copying'").fetchone()

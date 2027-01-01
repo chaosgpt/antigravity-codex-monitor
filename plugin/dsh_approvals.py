@@ -591,6 +591,8 @@ def tool_arguments(call):
                 args = decode_object(args)
             except (ValueError, RecursionError):
                 return None
+        # A lazy call already contains typed fields. Preserve quoted reasons verbatim.
+        return args if isinstance(args, dict) else None
     elif name not in (TOOL,'mcp_codex_monitor_'+TOOL,'mcp_antigravity_codex_monitor_'+TOOL,'mcp_antigravity-codex-monitor_monitor_'+TOOL):
         return None
     else:

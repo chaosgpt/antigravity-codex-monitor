@@ -15,12 +15,13 @@ WARNING = "Recent Codex activity. Exit other CLI sessions, including idle prompt
 
 
 def _directory(value):
+    from dispatch_workspace import workspace_path
     if not isinstance(value, (str, Path)):
         raise ValueError("Missing session directory")
-    path = Path(value)
+    path = workspace_path(value)
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("Expected an existing absolute session directory")
-    return path.resolve(strict=True)
+    return workspace_path(path.resolve(strict=True))
 
 
 def _files(sid=""):
@@ -405,7 +406,7 @@ def web_chats(state):
     return chats
 
 
-def web_owner(data):
+def web_owner(data, *, allow_peer=True):
     import routing
     owner = routing.identity(data.get("conversation_id"))
     token = data.get("chat_token")
@@ -415,7 +416,7 @@ def web_owner(data):
         if db and hmac.compare_digest(web_token(owner),token):
             if db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL", (owner,)).fetchone():
                 return owner
-        elif db:
+        elif db and allow_peer:
             members = _project_chats()
             if owner in members:
                 project = members[owner][1]
